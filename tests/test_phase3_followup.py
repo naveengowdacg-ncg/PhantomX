@@ -244,7 +244,7 @@ def _workflow(tools, handler):
         risk_engine=RiskEngine(),
         logger=logger,
         max_workers=2,
-        scope=TargetScope(True, ["127.0.0.1", "lab.test", "*.lab.test"]),
+        scope=TargetScope(True, ["127.0.0.1", "::1"]),
     )
     engine._show_loading = lambda *args: None
     return engine, logger
@@ -285,7 +285,7 @@ def test_scoped_enrichment_future_exception_is_recorded_and_keeps_discovery():
                 "observation",
                 target=target,
                 source_tool="subfinder",
-                metadata={"hostname": "api.lab.test"},
+                metadata={"hostname": "::1"},
             )
             return _tool_result(tool["name"], tool["category"], target, findings=[finding])
         return _tool_result(tool["name"], tool["category"], target)
@@ -299,11 +299,11 @@ def test_scoped_enrichment_future_exception_is_recorded_and_keeps_discovery():
         raise RuntimeError("scoped future failure")
 
     engine._run_scoped_tool_with_loading = scoped_worker
-    session = engine.run(Session(target="lab.test", profile="standard"))
+    session = engine.run(Session(target="127.0.0.1", profile="standard"))
 
     failed = next(
         result for result in session.results
-        if result.tool == "httpx" and result.target == "api.lab.test"
+        if result.tool == "httpx" and result.target == "::1"
     )
     assert failed.status == "error"
     assert "scoped future failure" in failed.stderr
@@ -312,7 +312,7 @@ def test_scoped_enrichment_future_exception_is_recorded_and_keeps_discovery():
         for result in session.results
     )
     assert any(
-        result.tool == "httpx" and result.target == "lab.test"
+        result.tool == "httpx" and result.target == "127.0.0.1"
         and result.status == "success"
         for result in session.results
     )
@@ -626,18 +626,16 @@ def _direct_scan_app(tmp_path, result, normalizer, risk):
     app = App.__new__(App)
     app.scope = TargetScope(True, ["127.0.0.1"])
     app.target = "127.0.0.1"
-    app.registry = SimpleNamespace(get=lambda name: {
-        "name": name,
-        "category": "recon",
-        "executable": "scanner",
-        "enabled": True,
-    })
-    app.adapter_manager = SimpleNamespace(run=lambda *args, **kwargs: result)
-    app.executor = object()
+    app.settings = {"allowed_profiles": ["standard"], "default_profile": "standard"}
+
+    def recorded_check(target, profile, selected, scenario):
+        app.process_result(result)
+        return Session(target, profile, results=[result])
+
+    app.checks = SimpleNamespace(run=recorded_check)
     app.normalizer = normalizer
     app.risk = risk
     app.logger = _Logger()
-    app.workflow = SimpleNamespace(_correlate_session_findings=lambda session: None)
     app.reporter = Reporter(tmp_path)
     app.last_session = None
     persisted = []
@@ -656,7 +654,7 @@ def test_direct_cli_scan_retains_result_after_normalization_failure(tmp_path, ca
             raise ValueError("parser failed")
 
     app, persisted = _direct_scan_app(tmp_path, result, BrokenNormalizer(), RiskEngine())
-    app.run_tool("scanner")
+    app.run_profile()
 
     assert app.last_session.results == [result]
     assert persisted == [app.last_session]
@@ -687,7 +685,7 @@ def test_direct_cli_scan_retains_result_after_scoring_failure(tmp_path, capsys):
             raise ValueError("scorer failed")
 
     app, persisted = _direct_scan_app(tmp_path, result, PassNormalizer(), BrokenScorer())
-    app.run_tool("scanner")
+    app.run_profile()
 
     assert persisted == [app.last_session]
     assert result.status == "scoring_error"
@@ -715,17 +713,10 @@ def test_direct_cli_exports_specialized_adapter_parser_failure(tmp_path, capsys,
             '{"scanner":"raw"}\n', "scanner warning", 0, "success"
         )),
     )
-    app, persisted = _direct_scan_app(
-        tmp_path,
-        _tool_result("nuclei", "vuln", "127.0.0.1"),
-        Normalizer(),
-        RiskEngine(),
-    )
-    app.adapter_manager = SimpleNamespace(
-        run=lambda tool, target, executor, extra_args=None: adapter.scan(target, extra_args)
-    )
+    captured = adapter.scan("127.0.0.1")
+    app, persisted = _direct_scan_app(tmp_path, captured, Normalizer(), RiskEngine())
 
-    app.run_tool("scanner")
+    app.run_profile()
     app.reports("json")
     report = json.loads(next(tmp_path.glob("session_*.json")).read_text(encoding="utf-8"))
 

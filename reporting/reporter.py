@@ -1,22 +1,26 @@
-
 import json
 import hashlib
 import math
 import re
-import textwrap
+import os
+import tempfile
+from collections import Counter, defaultdict, deque
 import unicodedata
 from pathlib import Path
 from html import escape
-from urllib.parse import urlsplit, urlunsplit
 
+from core.privacy import redact_text, safe_endpoint
+from reporting.health import run_health, status_name
+from reporting.html_report import render_html
+from reporting.pdf_report import pdf_report_lines, render_pdf
 from analysis.correlation import CorrelationEngine
 from analysis.asset_intelligence import AssetIntelligenceBuilder
 
 
 class Reporter:
-    _URL_PATTERN = re.compile(
-        r"(?i)(?:https?:/{0,2}|[a-z][a-z0-9+.-]*://|//)[^\s<>\"']+"
-    )
+    _redact_urls = staticmethod(redact_text)
+    _safe_endpoint = staticmethod(safe_endpoint)
+    SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
     _MAX_FILENAME_ID = 160
     VERIFICATION_FIELDS = {
         "verification_status": "Verification status",
@@ -27,20 +31,105 @@ class Reporter:
 
     def __init__(self, reports_dir="reports"):
         self.dir = Path(reports_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    @staticmethod
+    def _publish(path, content):
+        """Publish a complete file or leave the previous report intact."""
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=path.parent, prefix=".export-", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return path
+
+    @classmethod
+    def severity_name(cls, value):
+        name = str(value).strip().lower()
+        if name == "informational":
+            return "info"
+        return name if name in cls.SEVERITIES else "unknown"
+
+    @staticmethod
+    def local_outcome(entry):
+        """Only fixed labels from built-in checks may enter aggregate exports."""
+        metadata = entry["finding"].metadata
+        status = metadata.get("verification_status") if isinstance(metadata, dict) else None
+        if status in ("local_review", "local_pass", "local_recorded"):
+            return status[6:]
+        return ""
+
+    @staticmethod
+    def local_summary(summary):
+        counts = summary.get("local_outcomes", {})
+        if not counts:
+            return ""
+        return (f"Local results  /  {counts['review']} need review  /  "
+                f"{counts['pass']} passed  /  {counts['recorded']} recorded")
+
+    @classmethod
+    def summary(cls, session, entries):
+        """Only controlled labels and aggregate counts may enter summary JSON."""
+        levels = dict.fromkeys(cls.SEVERITIES, 0)
+        for entry in entries:
+            levels[cls.severity_name(entry["finding"].severity)] += 1
+        statuses = Counter(status_name(run.status) for run in session.results)
+        raw = sum(len(run.findings) for run in session.results)
+        local = Counter(cls.local_outcome(entry) for entry in entries)
+        local.pop("", None)
+        summary = {
+            "raw_finding_count": raw,
+            "distinct_report_entry_count": len(entries),
+            "grouped_detection_count": raw - len(entries),
+            "severity_counts": levels,
+            "run_counts": dict(sorted(statuses.items())),
+            "incomplete_count": len(session.results) - statuses["success"],
+            "conflict_count": sum(entry["verification_conflict"] for entry in entries),
+            "multi_source_count": sum(entry["shared"] for entry in entries),
+        }
+
+        if local:
+            summary["local_outcomes"] = {key: local[key] for key in ("pass", "review", "recorded")}
+        return summary
+
+    @staticmethod
+    def review_notes(session):
+        # Older sessions can contain copies of truncated diagnostics. The cutoff
+        # can remove URL delimiters, so do not attempt to display those copies.
+        diagnostics = tuple(str(run.stderr)[:500] for run in session.results if run.stderr)
+        notes = []
+        for value in session.notes:
+            note = str(value)
+            if note.startswith("Tool ") and " finished with status " in note:
+                continue
+            if diagnostics and note.startswith(diagnostics):
+                continue
+            notes.append(redact_text(note))
+        return notes
 
     @staticmethod
     def _display(value, missing="not provided"):
         return missing if value is None else str(value)
 
     @staticmethod
-    def _numeric(value):
+    def _numeric(value, default=0.0):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return 0.0
+            return default
         try:
-            return float(value) if math.isfinite(value) else 0.0
+            return float(value) if math.isfinite(value) else default
         except OverflowError:
-            return 0.0
+            return default
+
+    @classmethod
+    def score_label(cls, value):
+        score = cls._numeric(value, None)
+        return f"{score:.1f}" if score is not None else "n/a"
 
     @classmethod
     def _filename_id(cls, session_id):
@@ -55,17 +144,6 @@ class Reporter:
         prefix_length = cls._MAX_FILENAME_ID - len(digest) - 1
         prefix = safe_id[:prefix_length].rstrip("._") or "session"
         return f"{prefix}-{digest}"
-
-    @classmethod
-    def _redact_urls(cls, value):
-        """Remove URL userinfo, query strings, and fragments from display text."""
-        text = str(value).encode("utf-8", errors="surrogatepass").decode(
-            "utf-8", errors="replace"
-        )
-        return cls._URL_PATTERN.sub(
-            lambda match: cls._safe_endpoint(match.group(0)) or "[invalid URL]",
-            text,
-        )
 
     @staticmethod
     def _markdown(value):
@@ -96,12 +174,16 @@ class Reporter:
     def _html(cls, value):
         return escape(cls._redact_urls(value), quote=True)
 
-    def _flat_findings(self, session):
-        return [f for r in session.results for f in r.findings]
-
     def _correlated_findings(self, session):
         """Return one report entry per conservative correlation group."""
-        raw_findings = self._flat_findings(session)
+        # A saved finding ID can be missing or duplicated. Match each object
+        # occurrence back to its parent run without changing the stored record.
+        origins = defaultdict(deque)
+        raw_findings = []
+        for run_number, run in enumerate(session.results, 1):
+            for finding in run.findings:
+                raw_findings.append(finding)
+                origins[id(finding)].append((run_number, run))
         groups = CorrelationEngine().correlate(raw_findings)
         entries = []
 
@@ -111,19 +193,22 @@ class Reporter:
             representative = max(
                 group.findings,
                 key=lambda finding: (
-                    self._numeric(finding.score),
+                    self._numeric(finding.score, -1),
                     self._numeric(finding.confidence),
                 ),
             )
-            evidence = []
-            for finding in group.findings:
-                text = self._display(finding.evidence, missing="").strip()
-                if text and text not in evidence:
-                    evidence.append(text)
             detections = [
-                self._detection_record(finding, session.target)
+                self._detection_record(finding, session.target, *origins[id(finding)].popleft())
                 for finding in group.findings
             ]
+            evidence = list(dict.fromkeys(
+                item["evidence"].strip() for item in detections if item["evidence"].strip()
+            ))
+            sources = {}
+            for detection in detections:
+                name = detection["source"]
+                if name.casefold() != "unknown":
+                    sources.setdefault(name.casefold(), name)
             verification = [
                 {
                     "source": detection["source"],
@@ -139,10 +224,8 @@ class Reporter:
             }
             entries.append({
                 "finding": representative,
-                "sources": group.sources or sorted({
-                    finding.source_tool for finding in group.findings
-                    if isinstance(finding.source_tool, str) and finding.source_tool
-                }),
+                "sources": sorted(sources.values(), key=str.casefold),
+                "shared": len(sources) > 1,
                 "count": len(group.findings),
                 "confidence": group.confidence,
                 "evidence": evidence,
@@ -153,16 +236,25 @@ class Reporter:
 
         return sorted(
             entries,
-            key=lambda entry: self._numeric(entry["finding"].score),
-            reverse=True,
+            key=lambda entry: (
+                -self._numeric(entry["finding"].score, -1),
+                self.SEVERITIES.index(self.severity_name(entry["finding"].severity)),
+                str(entry["finding"].title).casefold(),
+            ),
         )
 
     def _asset_graph(self, session):
         # Rebuild for exports so edits/restored legacy sessions cannot expose a
         # stale graph. The builder does not mutate the source session.
-        return AssetIntelligenceBuilder().build(session)
+        try:
+            return AssetIntelligenceBuilder().build(session)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            # A malformed legacy record should not hide the review or raw data.
+            return {"summary": {"unavailable": True}}
 
     def _asset_surface_lines(self, graph):
+        if graph.get("summary", {}).get("unavailable"):
+            return ["Asset summary unavailable. Some saved records could not be read."]
         summary = graph.get("summary", {}) if isinstance(graph, dict) else {}
         assets = graph.get("assets", []) if isinstance(graph, dict) else []
         relationships = graph.get("relationships", []) if isinstance(graph, dict) else []
@@ -253,53 +345,7 @@ class Reporter:
             if metadata.get(key) is not None
         ]
 
-    @staticmethod
-    def _malformed_url_without_secrets(value):
-        """Conservatively remove URL authority userinfo and suffixes on parse errors."""
-        text = str(value).split("#", 1)[0].split("?", 1)[0]
-        if "://" in text:
-            prefix, remainder = text.split("://", 1)
-            prefix += "://"
-        elif text.startswith("//"):
-            prefix, remainder = "//", text[2:]
-        elif re.match(r"(?i)^https?:", text):
-            prefix, remainder = text.split(":", 1)
-            prefix += ":"
-        else:
-            return text
-        remainder = remainder.lstrip("/")
-        authority, separator, path = remainder.partition("/")
-        if "@" in authority:
-            authority = authority.rsplit("@", 1)[-1]
-        return prefix + authority + (separator + path if separator else "")
-
-    @classmethod
-    def _safe_endpoint(cls, value):
-        """Expose endpoint identity without credentials, query strings, or fragments."""
-        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-            return None
-        text = str(value).strip()
-        if not text:
-            return None
-        try:
-            parsed = urlsplit(text)
-            if parsed.netloc:
-                host = parsed.hostname or ""
-                if ":" in host and not host.startswith("["):
-                    host = f"[{host}]"
-                try:
-                    port = parsed.port
-                except ValueError:
-                    port = None
-                authority = f"{host}:{port}" if port is not None else host
-                text = urlunsplit((parsed.scheme, authority, parsed.path, "", ""))
-            else:
-                text = cls._malformed_url_without_secrets(text)
-        except ValueError:
-            text = cls._malformed_url_without_secrets(text)
-        return text[:500]
-
-    def _detection_record(self, finding, default_target):
+    def _detection_record(self, finding, default_target, run_number, run):
         """Project only report-safe, useful fields from one raw detection."""
         metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
         endpoint_fields = ("matched_at", "url", "endpoint", "endpoint_url", "path")
@@ -318,20 +364,26 @@ class Reporter:
             return values
 
         status = metadata.get("verification_status")
+        source = next((
+            name.strip() for name in (finding.source_tool, run.tool)
+            if isinstance(name, str) and name.strip()
+        ), "unknown")
         return {
-            "source": finding.source_tool or "unknown",
+            "source": source,
+            "run_number": run_number,
+            "run_status": run.status,
             "finding_id": finding.finding_id,
             "title": finding.title,
             "category": finding.category,
             "severity": finding.severity,
             "score": finding.score,
             "scanner_severity": finding.scanner_severity,
-            "target": self._safe_endpoint(finding.target or default_target) or "not provided",
+            "target": self._safe_endpoint(finding.target or run.target or default_target) or "not provided",
             "endpoints": scalar_fields(endpoint_fields),
             "identifiers": scalar_fields(identifier_fields),
             "metadata": scalar_fields(context_fields),
             "recommendation": finding.recommendation,
-            "evidence": self._display(finding.evidence, missing=""),
+            "evidence": redact_text(self._display(finding.evidence, missing="")),
             "verification_status": None if status is None else str(status),
             "verification_details": [
                 item for item in self._verification_details(finding)
@@ -359,23 +411,36 @@ class Reporter:
             parts.append(f"confidence handling: {interpretation}")
         return "; ".join(parts)
 
+    def write_summary_json(self, session):
+        entries = self._correlated_findings(session)
+        data = {"schema_version": 1, "report_summary": self.summary(session, entries)}
+        # Avoid including even a user-selected session ID in this filename.
+        digest = self._filename_id(session.session_id).rsplit("-", 1)[-1]
+        path = self.dir / f"summary_{digest}.json"
+        return self._publish(path, json.dumps(data, indent=2, allow_nan=False))
+
     def write_json(self, session):
+        """Full-fidelity archive. Contains unredacted data and raw process output."""
         p = self.dir / f"session_{self._filename_id(session.session_id)}.json"
         entries = self._correlated_findings(session)
-        raw_count = len(self._flat_findings(session))
         data = session.as_dict()
         asset_graph = self._asset_graph(session)
         data["asset_intelligence"] = asset_graph
         data["report_summary"] = {
             "attack_surface": asset_graph["summary"],
-            "raw_finding_count": raw_count,
-            "distinct_report_entry_count": len(entries),
-            "grouped_detection_count": raw_count - len(entries),
+            **self.summary(session, entries),
+            "run_health": [
+                vars(run_health(i, run)) for i, run in enumerate(session.results, 1)
+            ],
             "correlation_groups": [
                 {
                     "representative_finding_id": entry["finding"].finding_id,
                     "source_tools": entry["sources"],
                     "detection_count": entry["count"],
+                    "detections": [
+                        {key: item[key] for key in ("finding_id", "source", "run_number", "run_status")}
+                        for item in entry["detections"]
+                    ],
                     "correlation_confidence": entry["confidence"],
                     "verification_statuses": [
                         {
@@ -390,47 +455,44 @@ class Reporter:
                 for entry in entries
             ],
         }
-        p.write_text(
-            json.dumps(data, indent=2, ensure_ascii=True, allow_nan=False),
-            encoding="utf-8",
-        )
-        return p
+        return self._publish(p, json.dumps(data, indent=2, ensure_ascii=True, allow_nan=False))
 
     def write_markdown(self, session):
         entries = self._correlated_findings(session)
         asset_graph = self._asset_graph(session)
-        raw_count = len(self._flat_findings(session))
-        duplicate_count = raw_count - len(entries)
+        summary = self.summary(session, entries)
+        raw_count = summary["raw_finding_count"]
+        duplicate_count = summary["grouped_detection_count"]
 
         lines = [
             "# Security Assessment Report\n",
             f"- Target: {self._code(session.target)}",
             f"- Profile: {self._code(session.profile)}",
+            f"- Started: {self._code(session.started_at)}",
             f"- Session: {self._code(session.session_id)}",
             f"- Raw findings: **{raw_count}**",
             f"- Distinct correlated findings: **{len(entries)}**",
             f"- Related duplicate detections grouped: **{duplicate_count}**",
             "",
-            "> PhantomX risk score/severity is its normalized prioritization; scanner severity is shown separately when available.",
+            "## Review summary",
+            "",
+            "| Critical | High | Medium | Low | Info | Unknown |",
+            "|---:|---:|---:|---:|---:|---:|",
+            "| " + " | ".join(str(n) for n in summary["severity_counts"].values()) + " |",
+            "",
+            f"- Verification conflicts: **{summary['conflict_count']}**",
+            f"- Findings from multiple sources: **{summary['multi_source_count']}**",
+            *([f"- **{self.local_summary(summary)}**"] if summary.get("local_outcomes") else []),
+            f"- Incomplete runs: **{summary['incomplete_count']} of {len(session.results)}**",
+            "",
+            "> PhantomX scores indicate review priority. Scanner severity is shown separately when available.",
             "> Correlation confidence is a fixed record-match indicator, not a calibrated probability or independent verification.",
             "",
         ]
-        lines.extend(["## Attack Surface", ""])
-        lines.extend(f"- {self._markdown(line)}" for line in self._asset_surface_lines(asset_graph))
-        lines.extend(["", "## Tool Execution"])
-
-        for result in session.results:
-            lines.append(
-                f"- **{self._markdown(result.tool)}** — {self._markdown(result.status)}, "
-                f"{result.duration_seconds:.2f}s, "
-                f"findings: {len(result.findings)}"
-            )
-
-        lines += ["", "## Workflow Notes", ""]
-        if session.notes:
-            lines.extend(f"- {self._markdown(note)}" for note in session.notes)
-        else:
-            lines.append("- No additional workflow notes.")
+        if not session.results:
+            lines.append("> Coverage is unknown because this session has no run records.")
+        elif summary["incomplete_count"]:
+            lines.append("> Coverage is incomplete. Review the run history before drawing conclusions.")
 
         lines += ["", "## Prioritized Findings", ""]
 
@@ -440,15 +502,16 @@ class Reporter:
                 "Review raw tool output and validate coverage."
             )
 
-        for entry in entries:
+        for number, entry in enumerate(entries, 1):
             finding = entry["finding"]
             source_text = ", ".join(entry["sources"]) or "unknown"
             scanner_severity = self._code(finding.scanner_severity or "not provided")
             score_detail = self._markdown(self._score_breakdown_text(finding))
-            lines.append("**Group summary (representative detection)**")
+            lines.append("")
             lines += [
-                f"### {self._markdown(self._display(finding.severity).upper())} — {self._markdown(finding.title)}",
-                f"- PhantomX risk score: **{self._markdown(finding.score)}/100**",
+                f"### {number:02d} · {self.severity_name(finding.severity).upper()} — {self._markdown(finding.title)}",
+                f"- PhantomX risk score: **{self.score_label(finding.score)}/100**",
+                f"- Representative recommendation: {self._markdown(finding.recommendation)}",
                 f"- Scanner severity: {scanner_severity}",
                 f"- Source tools: {self._code(source_text)}",
                 f"- Correlated detections: **{entry['count']}**",
@@ -466,8 +529,6 @@ class Reporter:
             else:
                 lines.append("- Evidence: Not provided")
 
-            lines.append(f"- Representative recommendation: {self._markdown(finding.recommendation)}")
-
             lines += ["", "**Individual detections**"]
             if entry["verification_conflict"]:
                 lines.append("- Conflicting verification states were reported by related detections.")
@@ -477,9 +538,10 @@ class Reporter:
                 lines += [
                     f"**Detection {index}: {self._markdown(detection['title'])}**",
                     f"- Source: {self._code(detection['source'])}",
+                    f"- Run {detection['run_number']}: {self._code(detection['run_status'])}",
                     f"- Finding ID: {self._code(detection['finding_id'])}",
                     f"- Category and PhantomX severity: {self._markdown(detection['category'])} / {self._markdown(detection['severity'])}",
-                    f"- PhantomX risk score: {self._code(detection['score'])}/100",
+                    f"- PhantomX risk score: {self._code(self.score_label(detection['score']))}/100",
                     f"- Target: {self._code(detection['target'])}",
                     f"- Scanner severity: {self._code(detection['scanner_severity'] or 'not provided')}",
                     f"- Verification status {self._code(status)}",
@@ -518,9 +580,23 @@ class Reporter:
                     lines.append("- Detection evidence: Not provided")
                 lines.append("")
 
+        lines += ["", "## Tool Execution", ""]
+        for index, result in enumerate(session.results, 1):
+            health = run_health(index, result)
+            lines.append(
+                f"- Run {index} · **{self._markdown(health.source)}** — {self._code(health.status)}, "
+                f"{health.duration}, findings: {health.findings}. {health.explanation}"
+            )
+        if not session.results:
+            lines.append("No runs recorded.")
+        lines.extend(["", "## Attack Surface", ""])
+        lines.extend(f"- {self._markdown(line)}" for line in self._asset_surface_lines(asset_graph))
+        lines.extend(["", "## Workflow Notes", ""])
+        for note in self.review_notes(session) or ["No additional workflow notes."]:
+            lines.append(f"- {self._markdown(note)}")
+
         p = self.dir / f"report_{self._filename_id(session.session_id)}.md"
-        p.write_text("\n".join(lines), encoding="utf-8")
-        return p
+        return self._publish(p, "\n".join(lines))
 
     def _html_detections(self, detections, verification_conflict):
         items = []
@@ -534,10 +610,13 @@ class Reporter:
             )
 
         for index, detection in enumerate(detections, start=1):
+            run_number = detection["run_number"]
             details = [
+                f'<li><a href="#run-{run_number}">Run {run_number}</a>'
+                f' &middot; {self._html(detection["run_status"])}</li>',
                 field("Finding ID", detection["finding_id"]),
                 field("Category", detection["category"]),
-                field("PhantomX risk score", detection["score"]),
+                field("PhantomX risk score", self.score_label(detection["score"])),
                 field("Target", detection["target"]),
                 field(
                     "Scanner severity",
@@ -588,145 +667,9 @@ class Reporter:
 
     def write_html(self, session):
         entries = self._correlated_findings(session)
-        asset_graph = self._asset_graph(session)
-        attack_surface_html = "<ul>" + "".join(
-            f"<li>{self._html(line)}</li>"
-            for line in self._asset_surface_lines(asset_graph)
-        ) + "</ul>"
-        raw_count = len(self._flat_findings(session))
-        duplicate_count = raw_count - len(entries)
-        rows = []
-
-        for entry in entries:
-            finding = entry["finding"]
-            detections_html = self._html_detections(
-                entry["detections"],
-                entry["verification_conflict"],
-            )
-
-            evidence_html = "<ul>" + "".join(
-                f"<li>{self._html(text[:500])}"
-                f"{' [truncated for report; full evidence is in JSON]' if len(text) > 500 else ''}</li>"
-                for text in entry["evidence"][:5]
-            ) + "</ul>" if entry["evidence"] else "&mdash;"
-            sources = ", ".join(entry["sources"]) or "unknown"
-            score_detail = self._score_breakdown_text(finding)
-            correlation_confidence = f"{entry['confidence']:.2f}"
-
-            rows.append(
-                "<tr>"
-                f"<td>{self._html(self._display(finding.severity).upper())}</td>"
-                f"<td>{self._html(finding.title)}</td>"
-                f"<td>{self._html(finding.category)}</td>"
-                f"<td>{self._html(finding.score)}</td>"
-                f"<td>{self._html(score_detail)}</td>"
-                f"<td>{self._html(finding.scanner_severity or 'not provided')}</td>"
-                f"<td>{self._html(sources)}</td>"
-                f"<td>{self._html(entry['count'])}</td>"
-                f"<td>{self._html(correlation_confidence)}</td>"
-                f"<td>{self._html(finding.recommendation)}</td>"
-                f"<td>{evidence_html}</td>"
-                f"<td>{detections_html}</td>"
-                "</tr>"
-            )
-
-        rows_html = "".join(rows) or (
-            '<tr><td colspan="12">No normalized findings.</td></tr>'
-        )
-
-        html = f"""<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>Security Assessment</title>
-<style>
-body {{
-    font-family: Arial, sans-serif;
-    margin: 40px;
-    background: #111827;
-    color: #e5e7eb;
-}}
-table {{
-    width: 100%;
-    border-collapse: collapse;
-}}
-th, td {{
-    padding: 10px;
-    border: 1px solid #374151;
-    text-align: left;
-    vertical-align: top;
-}}
-th {{
-    background: #1f2937;
-}}
-.meta {{
-    margin-bottom: 25px;
-}}
-.summary {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 18px;
-    margin: 18px 0 28px;
-}}
-.summary div {{
-    padding: 12px;
-    border: 1px solid #374151;
-    min-width: 150px;
-}}
-ul {{
-    margin: 0;
-    padding-left: 20px;
-}}
-</style>
-</head>
-<body>
-<h1>Security Assessment Report</h1>
-<div class="meta">
-<b>Target:</b> {self._html(session.target)}<br>
-<b>Profile:</b> {self._html(session.profile)}<br>
-<b>Session:</b> {self._html(session.session_id)}
-</div>
-<div class="summary">
-<div><b>Raw findings</b><br>{raw_count}</div>
-<div><b>Distinct findings</b><br>{len(entries)}</div>
-<div><b>Grouped duplicate detections</b><br>{duplicate_count}</div>
-</div>
-<h2>Attack Surface</h2>
-{attack_surface_html}
-<p>PhantomX risk score/severity is its normalized prioritization. Scanner severity is reported separately and may differ. Correlation confidence describes a heuristic record match, not independent verification.</p>
-<h2>Workflow Notes</h2>
-<ul>
-{''.join(f'<li>{self._html(note)}</li>' for note in session.notes) or '<li>No additional workflow notes.</li>'}
-</ul>
-<h2>Prioritized Findings</h2>
-<table>
-<thead>
-<tr>
-<th>Representative Severity</th>
-<th>Representative Finding</th>
-<th>Category</th>
-<th>Risk Score</th>
-<th>Score Breakdown</th>
-<th>Scanner Severity</th>
-<th>Source Tools</th>
-<th>Detections</th>
-<th>Correlation Confidence</th>
-<th>Recommendation</th>
-<th>Evidence</th>
-<th>Individual detections and verification</th>
-</tr>
-</thead>
-<tbody>
-{rows_html}
-</tbody>
-</table>
-</body>
-</html>
-"""
-
-        p = self.dir / f"report_{self._filename_id(session.session_id)}.html"
-        p.write_text(html, encoding="utf-8")
-        return p
+        html = render_html(self, session, entries, self.summary(session, entries))
+        path = self.dir / f"report_{self._filename_id(session.session_id)}.html"
+        return self._publish(path, html)
 
     @classmethod
     def _pdf_plain_text(cls, value):
@@ -747,163 +690,10 @@ ul {{
 
     def _pdf_report_lines(self, session):
         entries = self._correlated_findings(session)
-        asset_graph = self._asset_graph(session)
-        raw_count = len(self._flat_findings(session))
-        lines = [
-            "PhantomX Security Assessment Report",
-            f"Target: {session.target}",
-            f"Profile: {session.profile}",
-            f"Session: {session.session_id}",
-            f"Started: {session.started_at}",
-            f"Raw findings: {raw_count}",
-            f"Distinct correlated findings: {len(entries)}",
-            f"Related duplicate detections grouped: {raw_count - len(entries)}",
-            "",
-            "PhantomX risk scores are prioritization, not proof of exploitability.",
-            "Correlation confidence is a fixed record-match indicator, not probability.",
-            "",
-            "ATTACK SURFACE",
-        ]
-        lines.extend(self._asset_surface_lines(asset_graph))
-        lines += ["", "TOOL EXECUTION"]
-        for result in session.results:
-            lines.append(
-                f"{result.tool}: {result.status}; {result.duration_seconds:.2f}s; "
-                f"return code {result.return_code}; findings {len(result.findings)}"
-            )
-            if result.stderr:
-                lines.append(f"  Diagnostic: {result.stderr[:1200]}")
-
-        lines += ["", "WORKFLOW NOTES"]
-        lines.extend(session.notes or ["No additional workflow notes."])
-        lines += ["", "PRIORITIZED FINDINGS"]
-        if not entries:
-            lines.append("No normalized findings were produced.")
-
-        for entry in entries:
-            finding = entry["finding"]
-            lines += [
-                "",
-                f"{self._display(finding.severity).upper()} — {finding.title}",
-                f"PhantomX score: {self._numeric(finding.score):.1f}/100; "
-                f"scanner severity: {finding.scanner_severity or 'not provided'}",
-                f"Category: {finding.category}; sources: "
-                f"{', '.join(entry['sources']) or 'unknown'}; "
-                f"related detections: {entry['count']}; "
-                f"correlation indicator: {entry['confidence']:.2f}",
-                f"Score breakdown: {self._score_breakdown_text(finding)}",
-                f"Recommendation: {finding.recommendation}",
-            ]
-            for evidence in entry["evidence"][:5]:
-                shown = evidence[:800]
-                if len(evidence) > 800:
-                    shown += " [truncated; full evidence is in JSON]"
-                lines.append(f"Evidence: {shown}")
-            if not entry["evidence"]:
-                lines.append("Evidence: not provided")
-            if entry["verification_conflict"]:
-                lines.append("Warning: related detections report conflicting verification states.")
-
-            for index, detection in enumerate(entry["detections"], start=1):
-                status = detection["verification_status"] or "not provided"
-                lines += [
-                    f"  Detection {index}: {detection['title']}",
-                    f"    Source: {detection['source']}; ID: {detection['finding_id']}",
-                    f"    Target: {detection['target']}; verification: {status}",
-                    f"    Category/severity: {detection['category']} / {detection['severity']}; "
-                    f"score: {self._numeric(detection['score']):.1f}; "
-                    f"scanner severity: {detection['scanner_severity'] or 'not provided'}",
-                    f"    Recommendation: {detection['recommendation']}",
-                ]
-                for label, mapping in (
-                    ("Endpoint", detection["endpoints"]),
-                    ("Identifier", detection["identifiers"]),
-                    ("Metadata", detection["metadata"]),
-                ):
-                    for key, value in mapping.items():
-                        lines.append(f"    {label} {key}: {value}")
-                for label, value in detection["verification_details"]:
-                    lines.append(f"    {label}: {value}")
-                if detection["evidence"]:
-                    evidence = detection["evidence"]
-                    suffix = " [truncated; full evidence is in JSON]" if len(evidence) > 800 else ""
-                    lines.append(f"    Detection evidence: {evidence[:800]}{suffix}")
-                else:
-                    lines.append("    Detection evidence: not provided")
-        return [self._pdf_plain_text(line) for line in lines]
-
-    @staticmethod
-    def _pdf_literal(value):
-        return value.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return pdf_report_lines(self, session, entries, self.summary(session, entries))
 
     def write_pdf(self, session):
-        """Write a compact, dependency-free PDF assessment report.
-
-        Built-in PDF fonts are used for portability, so text outside the
-        supported ASCII subset is replaced with a readable approximation.
-        """
-        wrapped = []
-        for line in self._pdf_report_lines(session):
-            wrapped.extend(textwrap.wrap(
-                line,
-                width=94,
-                break_long_words=True,
-                break_on_hyphens=False,
-            ) or [""])
-        lines_per_page = 54
-        pages = [wrapped[i:i + lines_per_page] for i in range(0, len(wrapped), lines_per_page)] or [[]]
-        font_object = 3 + len(pages) * 2
-        objects = [
-            b"<< /Type /Catalog /Pages 2 0 R >>",
-            (
-                "<< /Type /Pages /Kids ["
-                + " ".join(f"{3 + i * 2} 0 R" for i in range(len(pages)))
-                + f"] /Count {len(pages)} >>"
-            ).encode("ascii"),
-        ]
-        for index, page_lines in enumerate(pages):
-            page_id = 3 + index * 2
-            content_id = page_id + 1
-            content = ["BT", "/F1 10 Tf", "48 790 Td", "14 TL"]
-            for line in page_lines:
-                content.append(f"({self._pdf_literal(line)}) Tj")
-                content.append("T*")
-            content.append("ET")
-            stream = "\n".join(content).encode("ascii", errors="strict")
-            objects.append(
-                (
-                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-                    f"/Resources << /Font << /F1 {font_object} 0 R >> >> "
-                    f"/Contents {content_id} 0 R >>"
-                ).encode("ascii")
-            )
-            objects.append(
-                f"<< /Length {len(stream)} >>\nstream\n".encode("ascii")
-                + stream + b"\nendstream"
-            )
-        objects.append(
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
-            b"/Encoding /WinAnsiEncoding >>"
-        )
-
-        output = bytearray(b"%PDF-1.4\n%PhantomX\n")
-        offsets = [0]
-        for number, obj in enumerate(objects, start=1):
-            offsets.append(len(output))
-            output.extend(f"{number} 0 obj\n".encode("ascii"))
-            output.extend(obj)
-            output.extend(b"\nendobj\n")
-        xref_offset = len(output)
-        output.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
-        output.extend(b"0000000000 65535 f \n")
-        for offset in offsets[1:]:
-            output.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
-        output.extend(
-            (
-                f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
-                f"startxref\n{xref_offset}\n%%EOF\n"
-            ).encode("ascii")
-        )
+        entries = self._correlated_findings(session)
+        content = render_pdf(self, session, entries, self.summary(session, entries))
         path = self.dir / f"report_{self._filename_id(session.session_id)}.pdf"
-        path.write_bytes(output)
-        return path
+        return self._publish(path, content)

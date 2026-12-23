@@ -1,8 +1,11 @@
 """SQLite persistence and restoration for PhantomX assessment sessions."""
 import json
+import os
 import sqlite3
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 
 from core.models import (
     Endpoint, Finding, Observation, Service, Session, ToolResult,
@@ -56,14 +59,44 @@ class SQLiteSessionStore:
 
     def __init__(self, path="data/phantomx.sqlite3"):
         self.path = Path(path)
-        if str(self.path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = Lock()
+        self._closed = False
+        self._memory = None
+        if str(self.path) == ":memory:":
+            # The database lives on one connection, shared by the GUI and its worker.
+            self._memory = sqlite3.connect(":memory:", check_same_thread=False)
+        else:
+            # mkdir(parents=True) applies mode only to the last directory.
+            for parent in reversed(self.path.parents):
+                if not parent.exists():
+                    parent.mkdir(mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                with suppress(FileExistsError):
+                    self.path.touch(mode=0o600, exist_ok=False)
         self._initialize()
 
+    @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(str(self.path), timeout=10)
-        connection.row_factory = sqlite3.Row
-        return connection
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("The session store is closed.")
+            db = self._memory or sqlite3.connect(str(self.path), timeout=10)
+            try:
+                db.row_factory = sqlite3.Row
+                with db:
+                    yield db
+            finally:
+                # SQLite's context manager ends the transaction but leaves the handle open.
+                if db is not self._memory:
+                    db.close()
+
+    def close(self):
+        """Release the in-memory database, if any, and stop accepting operations."""
+        with self._lock:
+            if self._memory is not None:
+                self._memory.close()
+                self._memory = None
+            self._closed = True
 
     def _initialize(self):
         with self._connect() as db:
@@ -131,3 +164,8 @@ class SQLiteSessionStore:
     def count(self):
         with self._connect() as db:
             return db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+
+    def quick_check(self):
+        """Check database consistency without returning payloads or error details."""
+        with self._connect() as db:
+            return db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"

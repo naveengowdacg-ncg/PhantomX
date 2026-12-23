@@ -341,21 +341,17 @@ def test_cli_default_alias_resolves_configured_profile_without_scanning():
     from core.models import Session
 
     app = App.__new__(App)
-    app.settings = {"default_profile": "aggressive", "allowed_profiles": ["aggressive"]}
+    app.settings = {"default_profile": "privacy", "allowed_profiles": ["privacy"]}
     app.target = "127.0.0.1"
-    app.last_session = None
-    app._validated_target = lambda: "127.0.0.1"
+    app._validated_target = lambda: app.target
     captured = []
-    app.workflow = SimpleNamespace(
-        PROFILES={"aggressive": []},
-        run=lambda session: captured.append(session),
-    )
-    app.persist_session = lambda session: None
+    app.checks = SimpleNamespace(run=lambda target, profile, *args: Session(target, profile))
+    app.persist_session = captured.append
     app.run_profile("default")
 
     assert len(captured) == 1
     assert isinstance(captured[0], Session)
-    assert captured[0].profile == "aggressive"
+    assert captured[0].profile == "privacy"
 
 
 def test_cli_execution_summary_counts_unavailable_and_failure_statuses(capsys):

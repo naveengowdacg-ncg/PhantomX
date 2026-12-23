@@ -1,4 +1,11 @@
 import json
+import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from stat import S_IMODE
+
+import pytest
 
 from core.models import (
     Endpoint, Finding, Observation, Service, Session, ToolResult,
@@ -98,3 +105,77 @@ def test_storage_round_trips_unpaired_surrogates_as_valid_json(tmp_path):
     restored = store.load(session.session_id)
 
     assert restored.results[0].findings[0].evidence == session.results[0].findings[0].evidence
+
+
+def test_default_session_ids_do_not_overwrite_records_in_the_same_second(tmp_path, monkeypatch):
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    monkeypatch.setattr("core.models.datetime", FrozenClock)
+    store = SQLiteSessionStore(tmp_path / "history.sqlite3")
+    first = Session("first.test", "standard")
+    second = Session("second.test", "standard")
+    assert first.session_id.startswith("20260102_030405_")
+    assert first.session_id != second.session_id
+    store.save(first)
+    store.save(second)
+    assert store.count() == 2
+    assert store.load(first.session_id).target == "first.test"
+    assert store.load(second.session_id).target == "second.test"
+
+
+def test_in_memory_store_survives_worker_save_until_closed():
+    store = SQLiteSessionStore(":memory:")
+    session = sample_session()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(store.save, session).result()
+        assert store.count() == 1
+        assert store.list_sessions()[0]["session_id"] == session.session_id
+        assert store.load(session.session_id).as_dict() == session.as_dict()
+    finally:
+        store.close()
+    store.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        store.count()
+
+
+def test_disk_connections_close_on_success_and_failure(tmp_path, monkeypatch):
+    connections = []
+    connect = sqlite3.connect
+
+    def record_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        connections.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", record_connection)
+    store = SQLiteSessionStore(tmp_path / "history.sqlite3")
+    session = sample_session()
+    store.save(session)
+    store.load(session.session_id)
+    session.target = None
+    with pytest.raises(sqlite3.IntegrityError):
+        store.save(session)
+    assert store.count() == 1
+    assert connections
+    for db in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            db.execute("SELECT 1")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_only_new_history_files_and_directories_are_private_by_default(tmp_path):
+    path = tmp_path / "local" / "data" / "history.sqlite3"
+    SQLiteSessionStore(path).save(sample_session())
+    for folder in (path.parent, path.parent.parent):
+        assert S_IMODE(folder.stat().st_mode) == 0o700
+    assert S_IMODE(path.stat().st_mode) == 0o600
+
+    path.parent.chmod(0o750)
+    path.chmod(0o640)
+    assert SQLiteSessionStore(path).count() == 1
+    assert S_IMODE(path.parent.stat().st_mode) == 0o750
+    assert S_IMODE(path.stat().st_mode) == 0o640

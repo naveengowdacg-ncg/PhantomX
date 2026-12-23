@@ -8,15 +8,16 @@ from pathlib import Path
 from core.scope import TargetScopeError, normalize_target
 
 
-KNOWN_PROFILES = ("passive", "stealth", "standard", "full", "aggressive")
+LOCAL_PROFILES = ("standard", "privacy", "demo", "full")
+# Parse older settings for offline review. The live runner has its own fixed catalog.
+KNOWN_PROFILES = (*LOCAL_PROFILES, "passive", "stealth", "aggressive")
 DEFAULT_SETTINGS = {
     "default_profile": "standard",
     "reports_dir": "reports",
     "max_workers": 4,
     "scope_required": True,
-    "allowed_profiles": list(KNOWN_PROFILES),
-    # Only local lab targets are trusted by default. Add hosts, IPs, or
-    # CIDR ranges here only when you are authorized to assess them.
+    "allowed_profiles": list(LOCAL_PROFILES),
+    # Settings can narrow the three loopback choices, never expand them.
     "authorized_targets": ["127.0.0.1", "localhost", "::1"],
 }
 

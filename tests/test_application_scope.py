@@ -28,7 +28,7 @@ def test_app_passes_configured_scope_validator_into_workflow(tmp_path, monkeypat
     }), encoding="utf-8")
 
     monkeypatch.setattr(main_module, "WorkflowEngine", CapturingWorkflow)
-    monkeypatch.setattr(main_module, "ToolRegistry", lambda: object())
+    monkeypatch.setattr(main_module, "ToolRegistry", lambda **kwargs: object())
     monkeypatch.setattr(main_module, "get_logger", lambda reports_dir: DummyLogger())
     monkeypatch.setattr(main_module, "ToolExecutor", CapturingExecutor)
     monkeypatch.setattr(main_module, "AdapterManager", lambda scope=None: object())
