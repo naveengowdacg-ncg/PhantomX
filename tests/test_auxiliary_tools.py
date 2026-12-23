@@ -217,7 +217,7 @@ def test_full_profile_hands_web_endpoint_to_vulnerability_tools_and_limits_tls_t
     assert any(r.tool == "nuclei" and r.target == "https://127.0.0.1" for r in session.results)
 
 
-def test_discovered_subdomain_is_http_probed_only_if_scope_authorizes_it():
+def test_remote_domain_is_blocked_even_when_allowlisted():
     from core.models import Finding, Session, ToolResult
     from core.scope import TargetScope
     from core.workflow import WorkflowEngine
@@ -250,7 +250,7 @@ def test_discovered_subdomain_is_http_probed_only_if_scope_authorizes_it():
     scope = TargetScope(scope_required=True, authorized_targets=["example.test", "*.example.test"])
     engine = WorkflowEngine(Registry(), executor, Adapters(), Normalizer(), Risk(), Logger(), scope=scope)
     engine.run(Session(target="example.test", profile="standard"))
-    assert ("httpx", "api.example.test") in executor.calls
+    assert executor.calls == []
 
     executor2 = Executor()
     restricted_scope = TargetScope(scope_required=True, authorized_targets=["example.test"])

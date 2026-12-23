@@ -30,9 +30,15 @@ class SessionReview:
     def matching(self, severity="all", query="", profile="evidence"):
         query = query.strip().casefold()
         for index, (level, title, sources, _, _) in enumerate(self.rows):
-            if profile == "remediation" and level == "info" and not self.entries[index]["verification_conflict"]:
-                continue
-            if severity == "shared":
+            if profile == "remediation" and level == "info":
+                entry = self.entries[index]
+                needs_review = any(d["verification_status"] == "local_review" for d in entry["detections"])
+                if not needs_review and not entry["verification_conflict"]:
+                    continue
+            if severity in ("pass", "review", "recorded"):
+                if Reporter.local_outcome(self.entries[index]) != severity:
+                    continue
+            elif severity == "shared":
                 if not self.entries[index]["shared"]:
                     continue
             elif severity == "conflicts":
@@ -48,6 +54,8 @@ class SessionReview:
         summary = self.summary
         runs = sum(summary["run_counts"].values())
         coverage = f"{summary['incomplete_count']} of {runs} runs incomplete" if runs else "No runs recorded"
+        if summary.get("local_outcomes"):
+            return f"{Reporter.local_summary(summary)}   ·   {coverage}"
         return (
             f"Distinct findings {len(self.rows)}   ·   Detections {summary['raw_finding_count']}"
             f"   ·   Shared {summary['multi_source_count']}   ·   Conflicts {summary['conflict_count']}   ·   {coverage}"
@@ -80,6 +88,9 @@ class SessionReview:
         entry = self.entries[index]
         finding = entry["finding"]
         level, title, sources, count, score = self.rows[index]
+        state = Reporter.local_outcome(entry)
+        if state:
+            title = f"[{state.upper()}]  {title}"
         lines = [
             title,
             f"{level.upper()}   ·   Score {score}/100   ·   {single_line(finding.category)}",
@@ -99,6 +110,9 @@ class SessionReview:
             if not actions:
                 lines.append("No recommendation recorded.")
             return "\n".join(lines)
+        if state and count == 1:
+            return "\n".join([title, redact_text(finding.evidence), "",
+                              "Recommendation", redact_text(finding.recommendation)])
         lines.extend([
             "", "Recommendation", redact_text(finding.recommendation or "No recommendation recorded."),
             "", "Score breakdown", redact_text(Reporter._score_breakdown_text(finding)),

@@ -56,6 +56,23 @@ class Reporter:
             return "info"
         return name if name in cls.SEVERITIES else "unknown"
 
+    @staticmethod
+    def local_outcome(entry):
+        """Only fixed labels from built-in checks may enter aggregate exports."""
+        metadata = entry["finding"].metadata
+        status = metadata.get("verification_status") if isinstance(metadata, dict) else None
+        if status in ("local_review", "local_pass", "local_recorded"):
+            return status[6:]
+        return ""
+
+    @staticmethod
+    def local_summary(summary):
+        counts = summary.get("local_outcomes", {})
+        if not counts:
+            return ""
+        return (f"Local results  /  {counts['review']} need review  /  "
+                f"{counts['pass']} passed  /  {counts['recorded']} recorded")
+
     @classmethod
     def summary(cls, session, entries):
         """Only controlled labels and aggregate counts may enter summary JSON."""
@@ -64,7 +81,9 @@ class Reporter:
             levels[cls.severity_name(entry["finding"].severity)] += 1
         statuses = Counter(status_name(run.status) for run in session.results)
         raw = sum(len(run.findings) for run in session.results)
-        return {
+        local = Counter(cls.local_outcome(entry) for entry in entries)
+        local.pop("", None)
+        summary = {
             "raw_finding_count": raw,
             "distinct_report_entry_count": len(entries),
             "grouped_detection_count": raw - len(entries),
@@ -74,6 +93,10 @@ class Reporter:
             "conflict_count": sum(entry["verification_conflict"] for entry in entries),
             "multi_source_count": sum(entry["shared"] for entry in entries),
         }
+
+        if local:
+            summary["local_outcomes"] = {key: local[key] for key in ("pass", "review", "recorded")}
+        return summary
 
     @staticmethod
     def review_notes(session):
@@ -459,6 +482,7 @@ class Reporter:
             "",
             f"- Verification conflicts: **{summary['conflict_count']}**",
             f"- Findings from multiple sources: **{summary['multi_source_count']}**",
+            *([f"- **{self.local_summary(summary)}**"] if summary.get("local_outcomes") else []),
             f"- Incomplete runs: **{summary['incomplete_count']} of {len(session.results)}**",
             "",
             "> PhantomX scores indicate review priority. Scanner severity is shown separately when available.",

@@ -1,13 +1,9 @@
 import shlex
-import sys
-import threading
-import time
 
 from core.adapter_manager import AdapterManager
 from core.executor import ToolExecutor
 from core.logger import get_logger
-from core.models import Session, ToolResult
-from datetime import datetime, timezone
+from core.local_checks import CHECKS, PROFILES, LocalChecks, available_profiles, default_profile
 from core.tool_registry import ToolRegistry
 from core.preflight import ToolPreflight
 from core.workflow import WorkflowEngine
@@ -21,16 +17,15 @@ from reporting.health import session_health
 from reporting.reporter import Reporter
 from reporting.review import FORMATS, SessionReview, export_reports, single_line
 from core.settings import load_settings
-from core.scope import TargetScope, TargetScopeError
+from core.scope import LoopbackScope, TargetScopeError, require_loopback
 from core.storage import SQLiteSessionStore
 
 
 BANNER = r"""
 ==============================================================
- Automated Cybersecurity Reconnaissance & Vulnerability
- Assessment Framework
+ PhantomX    /    Local defensive checks and saved assessments
 ==============================================================
- Type 'help' for commands. Use only on authorized targets.
+ Type 'help' for commands. Live checks stay on this computer.
 """
 
 
@@ -40,48 +35,13 @@ def _print_record(value):
 
 
 class App:
-    def show_loading(self, message, stop_event):
-        """Display a simple live spinner while an operation is running."""
-        spinner = ["|", "/", "-", "\\"]
-        index = 0
-
-        while not stop_event.is_set():
-            sys.stdout.write(
-                f"\r{message} {spinner[index % len(spinner)]}"
-            )
-            sys.stdout.flush()
-
-            index += 1
-            time.sleep(0.15)
-
-        sys.stdout.write("\r" + " " * (len(message) + 2) + "\r")
-        sys.stdout.flush()
-
-    def run_with_loading(self, message, function):
-        """Run a function while displaying a live loading indicator."""
-        stop_event = threading.Event()
-
-        loading_thread = threading.Thread(
-            target=self.show_loading,
-            args=(message, stop_event),
-            daemon=True
-        )
-
-        loading_thread.start()
-
-        try:
-            return function()
-        finally:
-            stop_event.set()
-            loading_thread.join()
-
     def __init__(self, settings_path="config/settings.json"):
         self.settings = load_settings(settings_path)
-        self.scope = TargetScope(
+        self.scope = LoopbackScope(
             scope_required=self.settings["scope_required"],
             authorized_targets=self.settings["authorized_targets"],
         )
-        self.registry = ToolRegistry()
+        self.registry = ToolRegistry(create=False)
         self.tool_preflight = ToolPreflight()
         self.logger = get_logger(self.settings["reports_dir"])
         self.executor = ToolExecutor(self.logger, scope=self.scope)
@@ -105,21 +65,19 @@ class App:
         )
 
         self.storage = SQLiteSessionStore("data/phantomx.sqlite3")
-        self.target = None
+        self.target = "127.0.0.1"
         self.last_session = None
+        self.checks = LocalChecks(self)
 
     def print_tools(self):
-        for t in self.registry.list():
-            if not isinstance(t, dict):
-                continue
-            state = "ON" if t.get("enabled", True) else "OFF"
-
-            print(
-                f"{t.get('name', '<unnamed>'):<12} "
-                f"{t.get('category', '<unknown>'):<10} "
-                f"[{state}]  "
-                f"{t.get('description', '')}"
-            )
+        allowed = available_profiles(self.settings)
+        print("Local checks")
+        for name, label in CHECKS.items():
+            profiles = [key for key in allowed if name in PROFILES[key]]
+            if profiles:
+                print(f"  {name:<10} {label:<24} {', '.join(profiles)}")
+        for name, checks in self.checks.presets.items():
+            print(f"  Temporary preset {name}  ·  {', '.join(checks)}")
 
     def preflight_tools(self):
         """Display read-only readiness checks for enabled external tools."""
@@ -130,12 +88,13 @@ class App:
         if not results:
             print("No enabled tools are configured.")
             return
-        print("\nTOOL PREFLIGHT")
+        print("\nLEGACY TOOL PREFLIGHT (inventory only, external execution disabled)")
         for result in results:
             print(
                 f"[{result['status'].upper()}] {result['name']}: "
                 f"{result['message']}"
             )
+
     def status(self):
         _print_record("\n" + "=" * 60)
         _print_record("PHANTOMX STATUS")
@@ -413,7 +372,7 @@ class App:
                 return
             print(view.executive_summary())
             return
-        if args and args[0].lower() in ("all", "shared", "conflicts", *Reporter.SEVERITIES):
+        if args and args[0].lower() in ("all", "shared", "conflicts", "pass", "review", "recorded", *Reporter.SEVERITIES):
             severity, args = args[0].lower(), args[1:]
         else:
             severity = "all"
@@ -427,7 +386,8 @@ class App:
                 continue
             level, title, sources, count, score = view.rows[index]
             entry = view.entries[index]
-            print(f"\n{index + 1:02}  {level.upper():<8}  {score:>5}  {title}")
+            label = Reporter.local_outcome(entry) or level
+            print(f"\n{index + 1:02}  {label.upper():<8}  {score:>5}  {title}")
             print(f"    {sources}  ({count} {'detection' if count == 1 else 'detections'})")
             if entry["verification_conflict"]:
                 print("    Verification states disagree.")
@@ -485,26 +445,16 @@ class App:
 
     def help(self):
         print("""
-Target / tools
-  target <host>                              Set authorized target
-  preflight                                   Check enabled tool executables and files
-  tools list                                 List registered tools
-  tools add <name> <category> <exe> [args...]
-      [--timeout <seconds>] [--retries <0-3>]
-      [--retry-on-timeout <true|false>] [--description <text>]
-      [--profile-modes <mode1,mode2,...>]
-      [--profile-args <mode:arg1,arg2,...> ...]
-      Add a tool; use {target} placeholder in args
-  tools remove <name>                        Remove a tool from the registry
-  tools enable <name>                        Enable a registered tool
-  tools disable <name>                       Disable a registered tool
-
-Assessment
-  scan <tool>                                Run one registered tool
-  scan profile <passive|stealth|standard|full|aggressive|default>  Run a profile
-  workflow full                              Run the full adaptive workflow
-  passive: Subfinder only; stealth: serial Subfinder + single-target HTTPX
-  standard: recon/web; full: all categories; aggressive: bounded wider Nmap scan
+Local checks
+  target <127.0.0.1|localhost|::1>           Choose this computer (default 127.0.0.1)
+  tools list                                 Show built-in checks and available profiles
+  preset add <name> <check> [check ...]      Remember checks until exit
+  preset remove <name>                       Forget a temporary preset
+  scan                                       Run the default local profile
+  scan profile <standard|privacy|demo|full>  Choose a profile
+  scan <check> [check ...]                   Choose checks for one run
+  scan demo [baseline|protected]             Exercise the built-in HTTP service
+  preflight                                  Inspect legacy tools without launching them
 
 Reports
   review [severity|shared|conflicts|all] [text]  Filter grouped findings by title or source
@@ -525,14 +475,11 @@ Reports
   exit
 
 Examples
-  target 127.0.0.1
-  scan nmap
-  scan profile standard
-  workflow full
-  tools add custom recon myscanner --target {target} --safe-mode
-  tools add mytool web myscanner -u {target} --timeout 180 --retries 1 --retry-on-timeout true --description "My custom web scanner"
-  tools add mytool vuln myscanner -t {target} --profile-modes standard,full --profile-args full:-deep-scan,{target}
-  tools remove custom
+  scan policy runtime
+  scan demo baseline
+  scan demo protected
+  compare --html
+  report all
 """)
 
     def _validated_target(self):
@@ -541,7 +488,7 @@ Examples
             print("Set a target first.")
             return None
         try:
-            return self.scope.validate(self.target)
+            return self.scope.validate(require_loopback(self.target))
         except TargetScopeError as exc:
             print(f"Target rejected: {exc}")
             return None
@@ -608,58 +555,11 @@ Examples
             f"results={len(session.results)}). Active target unchanged."
         )
 
-    def run_tool(self, name):
-        target = self._validated_target()
-        if target is None:
-            return
-
-        tool = self.registry.get(name)
-
-        if not tool:
-            print(f"Unknown tool: {name}")
-            return
-
-        if not tool.get("enabled", True):
-            print(f"Tool is disabled: {name}")
-            return
-
-        session = Session(
-            target,
-            f"single:{name}"
-        )
-
-        print(f"\n[+] Running {name} against {target}...")
-        started_at = datetime.now(timezone.utc).isoformat()
-        start_time = time.perf_counter()
-
+    def process_result(self, result):
+        """Keep captured records even if normalization or scoring fails."""
+        name = result.tool
         try:
-            result = self.adapter_manager.run(
-                tool,
-                target,
-                self.executor,
-            )
-        except Exception as exc:
-            result = ToolResult(
-                tool=name,
-                category=tool.get("category", "unknown"),
-                target=target,
-                started_at=started_at,
-                finished_at=datetime.now(timezone.utc).isoformat(),
-                return_code=None,
-                duration_seconds=round(time.perf_counter() - start_time, 3),
-                status="error",
-                command=(
-                    [tool["executable"]]
-                    if isinstance(tool.get("executable"), str)
-                    and tool["executable"]
-                    else []
-                ),
-                stderr=f"Tool execution failed ({type(exc).__name__}): {exc}",
-            )
-            self.logger.exception("Direct scan of %s failed: %s", name, exc)
-
-        try:
-            result = self.normalizer.parse(result)
+            self.normalizer.parse(result)
         except Exception as exc:
             result.status = "parse_error"
             result.stderr = "\n".join(
@@ -676,83 +576,27 @@ Examples
                 )
                 self.logger.exception("Direct scan scoring for %s failed: %s", name, exc)
 
-        # Preserve captured output and findings even when later processing fails.
-        session.results.append(result)
-        self.workflow._correlate_session_findings(session)
-
-        self.last_session = session
-        self.persist_session(session)
-
-        print("\n[+] Scan completed.")
-        print(f"Tool: {result.tool}")
-        print(f"Status: {result.status}")
-        print(
-            f"Duration: "
-            f"{result.duration_seconds:.3f}s"
-        )
-
-        if result.services:
-
-            print(
-                f"Services discovered: "
-                f"{len(result.services)}"
-            )
-
-            print("\n--- SERVICES ---")
-
-            for service in result.services:
-                print(
-                    f"{service.port}/{service.protocol}  "
-                    f"{service.state:<8} "
-                    f"{service.service:<15} "
-                    f"{service.version}"
-                )
-
-        print(
-            f"\nNormalized findings: "
-            f"{len(result.findings)}"
-        )
-
-    def run_profile(self, profile):
+    def run_profile(self, profile="default", selected=None, scenario="baseline"):
         target = self._validated_target()
         if target is None:
             return
-
         if profile == "default":
-            profile = self.settings["default_profile"]
-
-        if (
-            profile not in self.workflow.PROFILES
-            or profile not in self.settings["allowed_profiles"]
-        ):
-            allowed = ", ".join(self.settings["allowed_profiles"])
-            print(f"Profile must be one of: {allowed}.")
+            profile = default_profile(self.settings)
+        try:
+            session = self.checks.run(target, profile, selected, scenario)
+        except ValueError as exc:
+            _print_record(exc)
+            self.print_tools()
             return
-
-        session = Session(
-            target,
-            profile
-        )
-
-        self.workflow.run(session)
-
         self.last_session = session
         self.persist_session(session)
-
-        total_findings = sum(
-            len(r.findings)
-            for r in session.results
-        )
-
-        print(
-            f"Completed {profile}: "
-            f"{total_findings} findings"
-        )
+        for run in session.results:
+            _print_record(f"{run.tool}  ·  Status: {run.status}")
+            for record in run.findings:
+                state = record.metadata.get("verification_status", "").removeprefix("local_")
+                _print_record(f"  [{state.upper()}] {record.title}  ·  {record.evidence}")
         self.print_execution_summary(session)
-
-        print(
-            "Use 'report all' to export the session."
-        )
+        print("Use 'review remediation' for actions or 'report all' for exports.")
 
     @staticmethod
     def print_execution_summary(session):
@@ -869,174 +713,59 @@ Examples
                 print("Usage: results [tool]")
             return True
 
-        if cmd == "target" and len(parts) == 2:
+        if cmd == "target":
+            if len(parts) != 2:
+                print("Usage: target 127.0.0.1 | localhost | ::1")
+                return True
             try:
-                validated = self.scope.validate(parts[1])
+                validated = self.scope.validate(require_loopback(parts[1]))
+                self.scope.resolve_and_validate(validated)
             except TargetScopeError as exc:
                 print(f"Target rejected: {exc}")
                 return True
-
             self.target = validated
             print(f"Target set: {self.target}")
             return True
 
-        if cmd == "tools" and len(parts) >= 2:
+        if cmd == "tools":
+            if parts[1:] != ["list"]:
+                print("Select temporary checks with 'scan <check> [check ...]'. External tools are disabled.")
+            self.print_tools()
+            return True
 
-            action = parts[1]
-
+        if cmd == "preset":
             try:
-
-                if action == "list":
-                    self.print_tools()
-
-                elif action == "remove" and len(parts) == 3:
-                    self.registry.remove(parts[2])
-                    print("Tool removed.")
-
-                elif (
-                    action in {"enable", "disable"}
-                    and len(parts) == 3
-                ):
-                    self.registry.set_enabled(
-                        parts[2],
-                        action == "enable"
-                    )
-
-                    print(
-                        f"Tool {action}d."
-                    )
-
-                elif action == "add" and len(parts) >= 5:
-
-                    name, category, exe = parts[2:5]
-                    remaining = parts[5:]
-
-                    # Parse optional flags
-                    args = []
-                    timeout = 120
-                    retries = 0
-                    retry_on_timeout = False
-                    description = ""
-                    profile_modes = None
-                    profile_args = None
-
-                    i = 0
-                    while i < len(remaining):
-                        token = remaining[i]
-                        if token == "--timeout" and i + 1 < len(remaining):
-                            try:
-                                timeout = int(remaining[i + 1])
-                                i += 2
-                            except ValueError:
-                                print("Invalid timeout value")
-                                return True
-                        elif token == "--retries" and i + 1 < len(remaining):
-                            try:
-                                retries = int(remaining[i + 1])
-                                if not 0 <= retries <= 3:
-                                    print("Retries must be 0-3")
-                                    return True
-                                i += 2
-                            except ValueError:
-                                print("Invalid retries value")
-                                return True
-                        elif token == "--retry-on-timeout" and i + 1 < len(remaining):
-                            val = remaining[i + 1].lower()
-                            if val not in ("true", "false"):
-                                print("retry-on-timeout must be true or false")
-                                return True
-                            retry_on_timeout = val == "true"
-                            i += 2
-                        elif token == "--description" and i + 1 < len(remaining):
-                            description = remaining[i + 1]
-                            i += 2
-                        elif token == "--profile-modes" and i + 1 < len(remaining):
-                            modes = remaining[i + 1].split(",")
-                            for m in modes:
-                                if m not in self.settings["allowed_profiles"]:
-                                    print(f"Unknown profile mode: {m}")
-                                    return True
-                            profile_modes = modes
-                            i += 2
-                        elif token == "--profile-args" and i + 1 < len(remaining):
-                            # Format: mode:arg1,arg2,...
-                            pa = remaining[i + 1]
-                            if ":" not in pa:
-                                print("Profile args format: mode:arg1,arg2,...")
-                                return True
-                            mode, argstr = pa.split(":", 1)
-                            if mode not in self.settings["allowed_profiles"]:
-                                print(f"Unknown profile mode: {mode}")
-                                return True
-                            if profile_args is None:
-                                profile_args = {}
-                            profile_args[mode] = argstr.split(",")
-                            i += 2
-                        else:
-                            args.append(token)
-                            i += 1
-
-                    self.registry.add(
-                        name,
-                        category,
-                        exe,
-                        args,
-                        timeout=timeout,
-                        description=description,
-                        retries=retries,
-                        retry_on_timeout=retry_on_timeout,
-                    )
-
-                    # Update profile_modes and profile_args if provided
-                    if profile_modes is not None or profile_args is not None:
-                        tool = self.registry.get(name)
-                        if tool:
-                            if profile_modes is not None:
-                                tool["profile_modes"] = profile_modes
-                            if profile_args is not None:
-                                tool["profile_args"] = profile_args
-                            self.registry._save(self.registry.data)
-
-                    print(
-                        f"Tool added: {name}"
-                    )
-
+                if len(parts) >= 4 and parts[1] == "add":
+                    self.checks.add_preset(parts[2], parts[3:])
+                    print(f"Preset saved until exit. Use 'scan profile {parts[2]}'.")
+                elif len(parts) == 3 and parts[1] == "remove":
+                    self.checks.remove_preset(parts[2])
+                    print("Temporary preset removed.")
                 else:
-                    print(
-                        "Invalid tools command. "
-                        "Use 'help'."
-                    )
-
-            except ValueError as e:
-                print(e)
-
+                    print("Use 'preset add <name> <check> ...' or 'preset remove <name>'.")
+            except ValueError as error:
+                print(error)
             return True
 
-        if cmd == "scan" and len(parts) == 2:
-
-            if parts[1] == "profile":
-                print(
-                    "Use: scan profile <name>"
-                )
-
+        if cmd == "scan":
+            args = parts[1:]
+            if not args:
+                self.run_profile()
+            elif args[0] == "profile" and len(args) == 2:
+                self.run_profile(args[1])
+            elif args[0] == "demo" and len(args) == 2 and args[1] not in CHECKS:
+                self.run_profile("demo", scenario=args[1])
+            elif all(arg in CHECKS for arg in args):
+                # Use the matching preset when possible so equivalent runs compare cleanly.
+                preset = next((key for key in available_profiles(self.settings)
+                               if set(PROFILES[key]) == set(args)), "default")
+                self.run_profile(preset, selected=args)
             else:
-                self.run_tool(parts[1])
-
+                print("Choose built-in checks or 'scan profile <name>'.")
+                self.print_tools()
             return True
 
-        if (
-            cmd == "scan"
-            and len(parts) == 3
-            and parts[1] == "profile"
-        ):
-            self.run_profile(parts[2])
-            return True
-
-        if (
-            cmd == "workflow"
-            and len(parts) == 2
-            and parts[1] == "full"
-        ):
+        if cmd == "workflow" and parts[1:] == ["full"]:
             self.run_profile("full")
             return True
 

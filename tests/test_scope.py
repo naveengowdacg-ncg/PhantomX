@@ -484,44 +484,28 @@ def test_adapter_manager_defaults_to_local_scope_when_none_provided():
         assert adapter.scope.authorized_targets == ["127.0.0.1", "localhost", "::1"]
 
 
-def test_cidr_authorized_target_accepted_by_all_adapters(tmp_path, monkeypatch):
-    """When 192.168.31.0/24 is configured, 192.168.31.188 should be accepted by all adapters."""
-    import main as main_module
-    from core.scope import TargetScope
+def test_legacy_cidr_cannot_authorize_live_targets(tmp_path, monkeypatch):
+    from main import App
 
-    # Mock external tool executables as missing (we only test scope validation)
-    monkeypatch.setattr("shutil.which", lambda _: None)
-
+    monkeypatch.chdir(tmp_path)
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({
-        "default_profile": "standard",
-        "allowed_profiles": ["standard"],
-        "authorized_targets": ["127.0.0.1", "localhost", "::1", "192.168.31.0/24"],
+        "authorized_targets": ["127.0.0.1", "localhost", "::1", "192.0.2.0/24"],
         "scope_required": True,
     }), encoding="utf-8")
-
-    app = main_module.App(str(settings))
-
-    # Test that the configured scope accepts the target
-    validated = app.scope.validate("192.168.31.188")
-    assert validated == "192.168.31.188"
-
-    # Test that all adapters share the same scope
-    for name, adapter in app.adapter_manager.adapters.items():
-        assert adapter.scope is app.scope, f"Adapter {name} does not share app scope"
-
-    # Test adapter-level scope validation (simulating what happens during scan)
-    for name, adapter in app.adapter_manager.adapters.items():
-        if hasattr(adapter, 'scan'):
-            # Each adapter validates via its own scope, which should now be the configured one
-            try:
-                adapter.scope.validate_scan_target("192.168.31.188", require_resolution=False)
-            except TargetScopeError:
-                pytest.fail(f"Adapter {name} rejected in-scope target 192.168.31.188")
+    app = App(str(settings))
+    with pytest.raises(TargetScopeError, match="outside configured scope"):
+        app.scope.validate("192.0.2.18")
+    for adapter in app.adapter_manager.adapters.values():
+        assert adapter.scope is app.scope
+        assert adapter.scope.validate_scan_target("127.0.0.1") == "127.0.0.1"
+        with pytest.raises(TargetScopeError):
+            adapter.scope.validate_scan_target("192.0.2.18", require_resolution=False)
 
 
 def test_out_of_scope_target_rejected_by_all_adapters(tmp_path, monkeypatch):
     """An out-of-scope target should be rejected by all adapters when scope_required=True."""
+    monkeypatch.chdir(tmp_path)
     import main as main_module
     from core.scope import TargetScope, TargetScopeError
 

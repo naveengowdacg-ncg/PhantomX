@@ -1,144 +1,94 @@
-# PhantomX — Automated Cybersecurity Reconnaissance and Vulnerability Assessment Framework
+# PhantomX | Local defensive checks and assessment review
 
-PhantomX is a Python command-line framework for orchestrating authorized reconnaissance, normalizing scanner output, prioritizing findings, and producing assessment reports. Scanner matches are leads for review; they are not proof that a vulnerability is exploitable.
-
-> Use only against systems you own or have explicit authorization to assess. Start with local VMs/lab targets.
-
-## Design goals
-
-- Modular tool orchestration: add/remove tools without changing the core.
-- Adaptive assessment workflows: later stages can depend on earlier findings.
-- Configurable risk scoring and correlation.
-- Multiple assessment options/profiles.
-- Offline review with grouped findings, HTML, PDF, Markdown and two JSON export options.
-- Graceful failures, timeouts and execution logs.
+PhantomX checks its own installation, runs a live HTTP exercise on this computer
+and compares saved assessments. It includes a desktop dashboard and an interactive
+terminal. The local edition runs entirely in Python. No scanner installation, SSH
+connection, administrator privileges or API keys are required.
 
 ## Quick start
 
-```bash
-python -m venv .venv
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-# Kali/Linux:         source .venv/bin/activate
-python -m pip install -r requirements.txt
-python main.py
-```
-
-Python 3.10 or newer is required. The runtime and built-in PDF writer use only the
-Python standard library. Scanner programs are separate operating-system packages.
-For development, install `pytest` with `python -m pip install pytest` before running
-the test suite.
-
-From the repository root, run the regression suite and compile check with:
-
-```bash
-python -m pytest -q
-python -m compileall -q .
-```
-
-Inside the CLI:
+From the project directory, use Python 3.10 or newer. For the desktop app,
+Python must include Tk.
 
 ```text
-tools list
-tools add nmap recon nmap -sV {target}
-tools add whatweb web whatweb {target}
-tools add nikto web nikto -h {target}
-tools add nuclei vuln nuclei -u {target}
-tools remove nikto
-target 127.0.0.1
-scan nmap
-scan profile standard
-workflow full
-report html
-report pdf
+python gui.py
+```
+
+For the terminal run `python main.py`. At the `phantomx>` prompt, try the following.
+
+```text
+scan
+scan demo baseline
+review remediation
+scan demo protected
+compare --html
 report all
 ```
 
-The framework does not require all tools to be installed. Run `preflight` to check
-executable and wordlist availability without launching scanners. Missing tools are
-reported as unavailable and the workflow continues without claiming they succeeded.
+When prompted by `compare`, select the earlier **local-demo** session. The baseline
+fixture omits three headers. The protected fixture sets them. Each row should change
+from **Review** to **Pass**. The comparison is a separate HTML file. `report all`
+exports the current session. This exercise changes no installed application.
 
-## Local demonstration
+## Live profiles
 
-Start with a service you own that is bound to loopback, then use the CLI:
+| Profile | What runs |
+| --- | --- |
+| `standard` | Check target settings, process privileges, archive retention and SQLite consistency |
+| `privacy` | Count raw session archives and check the history database |
+| `demo` | Send one HTTP HEAD request to a temporary loopback fixture |
+| `full` | Run all checks including project fingerprints and the HTTP exercise |
+
+`scan` uses the configured default. `scan profile privacy` runs a named profile.
+`tools list` shows check names. `scan policy history` runs just those two checks.
+For a custom group that lasts until exit, enter the following.
 
 ```text
-preflight
-target 127.0.0.1
-scan profile standard
-results
-report all
+preset add exam privacy history integrity
+scan profile exam
+preset remove exam
 ```
 
-The exact findings depend on which scanners are installed and which local services
-are running. Review each tool status and its captured output; do not describe an
-unverified scanner match as a confirmed vulnerability.
+The preset holds check names only. Completed results retain their profile name in
+local history. The desktop supports the same temporary groups under **Save preset**.
 
+- **Policy** flags broad legacy settings. The live target gate always applies.
+- **Runtime** checks whether this process has elevated privileges.
+- **Privacy** counts regular `session_*.json` files in the report directory without
+  reading their contents. POSIX also checks the report directory and SQLite file
+  permissions. Windows ACLs are outside this check.
+- **History** runs a SQLite quick consistency check. It cannot establish whether
+  every saved observation is accurate.
+- **Integrity** records SHA-256 fingerprints of five program files. Compare with a
+  trusted earlier run to see changes. A change alone does not establish tampering.
+- **Demo** checks Cache-Control, X-Content-Type-Options and Referrer-Policy in
+  the temporary lab. It exercises the response parser and review pipeline.
 
-## Target authorization and configuration
+**Review** indicates an item worth checking. **Pass** applies to that one check.
+**Recorded** means a measurement is available for comparison. These observations
+have informational severity and zero risk score. `health incomplete` lists checks
+that could not finish. Cancellation takes effect between checks.
 
-PhantomX validates target syntax and enforces an explicit allowlist by default.
-The default `config/settings.json` permits only local lab targets (`127.0.0.1`,
-`localhost`, and `::1`). Before assessing another system, add its authorized hostname,
-IP address, or network CIDR to `authorized_targets` only when you have permission
-to test it. CIDR entries such as `192.168.56.0/24` are supported; wildcard DNS
-entries such as `*.lab.example` are also supported. Before an active scan, PhantomX
-resolves the hostname and requires every returned IPv4 and IPv6 address to match an
-authorized IP or CIDR entry. A hostname or wildcard entry alone authorizes the name,
-but does not authorize the addresses to which it resolves. Resolution failures and
-mixed in-scope/out-of-scope answers fail closed. PhantomX does not pin the checked
-addresses into third-party scanners, so DNS can change between validation and use.
+## Local boundary
 
-Example configuration for an explicitly authorized lab network:
+The only accepted targets are `127.0.0.1`, `localhost` and `::1`. Use `target ::1`
+for IPv6. PhantomX pins `localhost` to `127.0.0.1` without DNS. The HTTP exercise
+binds an OS-assigned port on the chosen loopback address, contacts only that socket,
+and closes it before recording the outcome. It accepts no user port, URL, redirect
+or proxy. Other checks need no network sockets. Use local paths for storage.
 
-```json
-{
-  "default_profile": "standard",
-  "reports_dir": "reports",
-  "max_workers": 4,
-  "scope_required": true,
-  "allowed_profiles": ["passive", "stealth", "standard", "full", "aggressive"],
-  "authorized_targets": ["127.0.0.1", "192.168.56.0/24"]
-}
-```
+`config/settings.json` controls the default profile, permitted profiles, optional
+additional target restrictions and report directory. Historical settings can be
+read, but disabling `scope_required`, adding a LAN or a wildcard, and loading an old
+session cannot enable external targets. Older installations should use the four
+local profile names above. The CLI and GUI do not dispatch executable tools or SSH.
+`preflight` is a read-only inventory of legacy scanner configuration.
+The legacy parsers and offline review still support earlier sessions.
 
-The `max_workers` setting controls concurrent discovery tasks, `reports_dir` controls
-report and execution-log output, and `allowed_profiles` restricts which scan profiles
-can be launched. `scan profile default` uses `default_profile`. Setting
-`scope_required` to `false` disables allowlist enforcement but does not disable target
-syntax validation; use that setting only when your assessment workflow explicitly
-requires it and you are authorized to assess the supplied targets.
+## Development
 
-Application settings accept max_workers as an integer or a decimal integer string from 1 through 64; booleans, fractional values, and malformed strings are rejected.
-
-Each tool may set `retries` from 0 to 3 (default 0). Only process-launch errors are
-retried by default; timed-out scans are never repeated unless `retry_on_timeout` is
-explicitly set to `true`. Non-zero scanner exit codes are retained as assessment
-outcomes and are not automatically retried.
-
-Scanner processes receive an argument list with `shell=False`. Output capture is
-limited to 1 MiB per stream by default, and configured timeouts must be between 1
-and 3,600 seconds. Timeout, output-limit, and cancellation states retain captured
-partial output and a diagnostic; cancellation terminates the process tree where the
-operating system permits it. Shipped HTTP tool configurations disable redirects or
-constrain crawling to the authorized hostname, and preflight rejects known unsafe
-redirect flags. This does not pin DNS or mediate custom tools that implement their
-own network requests.
-
-## Current implementation milestone
-
-Implemented foundation:
-- tool registry persisted in `config/tools.json`
-- safe argument-list execution (`shell=False`)
-- tool add/remove/list commands
-- scan profiles
-- adaptive workflow engine
-- result normalization
-- configurable risk scoring
-- JSON/Markdown/HTML/PDF reports
-- execution logging
-- conservative cross-tool finding correlation integrated into workflow completion
-- correlation metadata persisted with findings and sessions
-- reports that group related detections, retain source/evidence, and distinguish PhantomX risk scores from scanner severity
+Install `pytest` separately. Run `python -m pytest -q` and `python -m compileall -q .`.
+The live HTTP tests create their own short-lived loopback fixtures.
 
 ## Correlation and prioritization
 
@@ -153,7 +103,7 @@ Correlation confidence is a fixed record-match indicator, not a calibrated proba
 The **PhantomX risk score** is calculated using the configured weighted risk model and
 severity thresholds. **Scanner severity** is retained separately when the source scanner
 provides it, so differences between the two are visible rather than silently overwritten.
-The current model weights and thresholds remain unchanged.
+The historical risk weights and thresholds remain unchanged.
 
 Open services and technology fingerprints are represented as zero-risk
 observations; a listening port or product banner is not a confirmed vulnerability.
@@ -207,12 +157,8 @@ query strings, and fragments; raw scanner evidence remains in the machine-readab
 session. Findings without a defensible asset link remain in the graph as
 assessment-context records rather than being asserted to affect the root asset.
 
-The projection makes no network requests. DNS relationships are built only from
-recognized structured or host [A|AAAA|CNAME] value dnsx records. The active-scan
-scope check resolves target names and checks every returned address, but the
-resolution is not pinned into third-party tools. Shipped configurations constrain
-redirect behavior for known HTTP tools; custom tools can require separate review.
-The graph does not verify vulnerabilities or compare graph changes across sessions.
+The projection makes no network requests. DNS relationships come from previously
+recorded results.
 
 ## Assessment history
 
@@ -283,32 +229,5 @@ version control. Human-readable reports mask
 common secrets but can still include sensitive targets, paths and evidence.
 Review files before sharing them.
 
-The project includes a CLI and an optional Tk desktop GUI. Advanced adaptive-intelligence
-features remain outside the college submission scope.
-
-## Optional reconnaissance tools (batch integration)
-
-PhantomX can integrate the following optional command-line tools when installed and present in `PATH`: `subfinder`, `dnsx`, ProjectDiscovery `httpx`, `katana`, `testssl.sh` (Kali package command: `testssl`), and `gobuster`. They are enabled in `config/tools.json`; unavailable tools return a missing-tool status rather than being treated as findings. Subfinder is skipped for IP/localhost targets because passive subdomain discovery requires a domain. On Kali/Linux, Gobuster defaults to `/usr/share/wordlists/dirb/common.txt`; change the configured path if your system stores the wordlist elsewhere.
-
-New reconnaissance results are recorded as observations (zero impact/exploitability) until independently validated. Keep target authorization and scope enforcement enabled, especially when reviewing discovered hosts or endpoints.
-
-## Phase 2: workflow scope and tool preflight
-
-Run `preflight` in the CLI to check enabled tools without launching them. Results identify tools as `ready`, `unavailable` (executable not found on PATH), or `misconfigured` (invalid configuration or a missing required file when the executable is available). Tool file dependencies are declared in `config/tools.json` with `required_files`; update that field and the matching tool argument when a wordlist or other input lives elsewhere. Checks use the current operating system's paths and PATH and do not run shell commands.
-
-Profiles have distinct selection and execution rules:
-
-- `passive` runs only tools explicitly assigned to passive discovery (the default registry selects Subfinder). It does not probe the target or trigger downstream assessments.
-- `stealth` runs passive discovery and a single-target HTTPX metadata check, serially. It does not assess discovered subdomains or run downstream web tools. This limits scope and concurrency; it does not make traffic invisible.
-- `standard` runs enabled recon and web-category tools, using adaptive decisions to select web checks. It excludes vulnerability-category tools.
-- `full` runs enabled recon, web, and vulnerability-category tools.
-- `aggressive` uses the full tool selection and the configured Nmap `-p1-1024 -T4 --max-retries 1 --host-timeout 120s` override. Aggressive workflow concurrency is capped at four workers and remains bounded by each tool's process timeout. It does not enable an exploitation framework.
-
-`scan profile default` resolves `default_profile` before execution. Optional `profile_modes` lists restrict a tool to named profiles; `profile_args` maps a profile to an alternate string argument list. Restricted profiles default to Subfinder for `passive` and Subfinder/HTTPX for `stealth`; other tools must be explicitly configured for these modes. Preflight validates both fields.
-
-Discovered HTTP(S) endpoints can drive the existing downstream web decisions. Each derived active probe rechecks the endpoint hostname against `authorized_targets`; a discovery result alone does not authorize a new host. Missing or failed optional tools are recorded and do not stop other workflow stages. HTTPX and Gobuster path results remain observations until independently verified.
-
-Architecture details, troubleshooting, and the tracked completion checklist are in
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
-[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md), and
-[`docs/COMPLETION_CHECKLIST.md`](docs/COMPLETION_CHECKLIST.md).
+See the [GUI guide](docs/GUI.md), [architecture](docs/ARCHITECTURE.md)
+and [troubleshooting guide](docs/TROUBLESHOOTING.md).

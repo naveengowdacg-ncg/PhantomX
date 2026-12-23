@@ -4,16 +4,14 @@
   "max_workers": 4,
   "scope_required": true,
   "allowed_profiles": [
-    "passive",
-    "stealth",
     "standard",
-    "full",
-    "aggressive"
+    "privacy",
+    "demo",
+    "full"
   ],
   "authorized_targets": [
     "127.0.0.1",
     "localhost",
-    "::1",
-    "192.168.31.0/24"
+    "::1"
   ]
 }

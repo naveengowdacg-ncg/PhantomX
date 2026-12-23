@@ -172,6 +172,10 @@ def _finding(reporter, entry, number, level):
     sources = ", ".join(entry["sources"]) or "unknown"
     score = reporter.score_label(finding.score)
     score_suffix = "" if score == "n/a" else " / 100"
+    local = reporter.local_outcome(entry)
+    result = f'<span class="muted">Risk score &nbsp; <strong>{html(score)}</strong>{score_suffix}</span>'
+    if local:
+        result = f'<span class="muted">Local check &nbsp; <strong>{local.upper()}</strong></span>'
     count = entry["count"]
     conflict = (
         '<p class="notice">Sources disagree on verification. Review each detection.</p>'
@@ -182,7 +186,7 @@ def _finding(reporter, entry, number, level):
 <article id="finding-{number}" class="panel">
   <div class="row">
     <span class="level {level}">#{number:02} &nbsp; {level}</span>
-    <span class="muted">Risk score &nbsp; <strong>{html(score)}</strong>{score_suffix}</span>
+    {result}
   </div>
   <h3>{html(finding.title)}</h3>
   <p class="muted">{html(finding.category)} &middot; Sources &nbsp; {html(sources)}</p>
@@ -235,7 +239,10 @@ def render_html(reporter, session, entries, summary):
             f'{summary["incomplete_count"]} of {len(session.results)} runs did not finish successfully. '
             '<a href="#coverage">Review run status</a> before interpreting findings.</p>'
         )
-    if cards:
+    if summary.get("local_outcomes"):
+        distribution = f'<p class="action"><strong>{reporter.local_summary(summary)}</strong></p>'
+        findings = "".join(cards)
+    elif cards:
         findings = (
             f'<p class="muted">Findings from multiple sources &middot; <b>{summary["multi_source_count"]}</b><br>'
             'Scores indicate review priority. Source ratings may differ. '

@@ -119,33 +119,21 @@ def test_runner_rejects_unbounded_timeout_and_invalid_command():
     assert invalid_command.status == "misconfigured"
 
 
-def test_dns_resolution_requires_every_address_to_be_in_authorized_scope(monkeypatch):
-    responses = [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.18", 0)),
-        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::4", 0, 0, 0)),
-    ]
-    monkeypatch.setattr("core.scope.socket.getaddrinfo", lambda *args, **kwargs: responses)
+def test_localhost_is_pinned_even_if_resolver_is_untrusted(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: pytest.fail("unexpected DNS"))
+    scope = TargetScope(True, ["localhost", "127.0.0.1", "::1"])
+    assert scope.resolve_and_validate("LOCALHOST") == ("127.0.0.1",)
+    assert scope.resolve_and_validate("::1") == ("::1",)
+    with pytest.raises(TargetScopeError):
+        TargetScope(True, ["localhost"]).resolve_and_validate("localhost")
+
+
+def test_live_resolution_rejects_authorized_remote_names_without_dns(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: pytest.fail("unexpected DNS"))
     scope = TargetScope(True, ["scan.lab.test", "192.0.2.0/24", "2001:db8::/32"])
-
-    assert scope.resolve_and_validate("scan.lab.test") == ("192.0.2.18", "2001:db8::4")
-
-
-def test_dns_resolution_fails_closed_for_mixed_or_unresolved_answers(monkeypatch):
-    mixed = [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.18", 0)),
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
-    ]
-    monkeypatch.setattr("core.scope.socket.getaddrinfo", lambda *args, **kwargs: mixed)
-    scope = TargetScope(True, ["scan.lab.test", "192.0.2.0/24"])
-    with pytest.raises(TargetScopeError, match="resolved outside configured IP scope"):
-        scope.resolve_and_validate("scan.lab.test")
-
-    monkeypatch.setattr(
-        "core.scope.socket.getaddrinfo",
-        lambda *args, **kwargs: (_ for _ in ()).throw(socket.gaierror("offline")),
-    )
-    with pytest.raises(TargetScopeError, match="Could not resolve active target"):
-        scope.resolve_and_validate("scan.lab.test")
+    for host in ("scan.lab.test", "192.0.2.18", "2001:db8::4"):
+        with pytest.raises(TargetScopeError, match="outside configured scope"):
+            scope.resolve_and_validate(host)
 
 
 def test_executor_rejects_out_of_scope_target_before_launch(monkeypatch):

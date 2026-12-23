@@ -2,7 +2,6 @@
 
 import ipaddress
 import re
-import socket
 from urllib.parse import urlsplit
 
 
@@ -118,8 +117,17 @@ def normalize_http_url(value):
     }
 
 
+def require_loopback(value):
+    """Accept only literal application targets, before DNS or URL normalization."""
+    if isinstance(value, str) and value.isascii() and value.lower() in LOCAL_ONLY_TARGETS:
+        return value.lower()
+    raise TargetScopeError(
+        "Target is outside configured scope. Use 127.0.0.1, localhost or ::1 on this computer."
+    )
+
+
 class TargetScope:
-    """Validate target syntax, authorization, and active DNS resolutions."""
+    """Match legacy policy entries offline. Live targets must also pass the loopback gate."""
 
     def __init__(self, scope_required=True, authorized_targets=None):
         self.scope_required = bool(scope_required)
@@ -131,104 +139,53 @@ class TargetScope:
             return target
         if not self.authorized_targets:
             raise TargetScopeError(
-                "No authorized targets are configured. Add an authorized host/IP/CIDR "
-                "to authorized_targets in config/settings.json."
+                "No authorized targets are configured. Select a local loopback address."
             )
         if not any(_matches_scope(target, item) for item in self.authorized_targets):
             raise TargetScopeError(
-                f"Target '{target}' is outside configured scope. Add it to "
-                "authorized_targets only if you have permission to assess it."
+                "Target is outside configured scope."
             )
         return target
 
     def resolve_and_validate(self, value):
-        """Resolve a host and require every returned IP to be explicitly authorized."""
-        target = self.validate(value)
-        try:
-            address = ipaddress.ip_address(target)
-        except ValueError:
-            try:
-                answers = socket.getaddrinfo(target, None, type=socket.SOCK_STREAM)
-            except OSError as exc:
-                raise TargetScopeError(
-                    f"Could not resolve active target '{target}': {exc}"
-                ) from exc
-            addresses = sorted({
-                ipaddress.ip_address(answer[4][0].split("%", 1)[0]).compressed
-                for answer in answers
-                if answer and len(answer) > 4 and answer[4]
-            })
-        else:
-            addresses = [address.compressed]
-        if not addresses:
-            raise TargetScopeError(f"Active target '{target}' resolved to no IP addresses.")
-        if self.scope_required:
-            denied = [
-                address for address in addresses
-                if not any(_matches_scope(address, item) for item in self.authorized_targets)
-            ]
-            if denied:
-                raise TargetScopeError(
-                    f"Active target '{target}' resolved outside configured IP scope: "
-                    + ", ".join(denied)
-                    + ". Add the authorized IP address or CIDR before scanning."
-                )
-        return tuple(addresses)
+        """Pin localhost to numeric loopback without asking a resolver."""
+        host = self.validate(require_loopback(value))
+        address = "127.0.0.1" if host == "localhost" else host
+        self.validate(address)
+        return (address,)
 
     def validate_scan_target(self, value, require_resolution=True):
-        """Validate a host, host:port, or HTTP(S) target at the execution boundary."""
-        if not isinstance(value, str) or not value.strip():
-            raise TargetScopeError("Scan target must be a non-empty string.")
-        raw = value.strip()
-        if "://" in raw:
-            host = normalize_http_url(raw)["host"]
-        elif raw.startswith("["):
-            try:
-                parsed = urlsplit("//" + raw)
-                if (
-                    not parsed.hostname
-                    or parsed.path
-                    or parsed.query
-                    or parsed.fragment
-                    or parsed.netloc.endswith(":")
-                ):
-                    raise TargetScopeError("Bracketed host and port target is malformed.")
-                port = parsed.port
-                if port is not None and not 1 <= port <= 65535:
-                    raise TargetScopeError("Target port must be between 1 and 65535.")
-                host = normalize_target(parsed.hostname)
-            except ValueError as exc:
-                if isinstance(exc, TargetScopeError):
-                    raise
-                raise TargetScopeError(f"Bracketed host and port target is malformed: {exc}") from exc
-        elif raw.count(":") == 1 and raw.rsplit(":", 1)[1].isdigit():
-            try:
-                parsed = urlsplit("//" + raw)
-                if not parsed.hostname or parsed.path or parsed.query or parsed.fragment:
-                    raise TargetScopeError("Host and port target is malformed.")
-                port = parsed.port
-                if port is None or not 1 <= port <= 65535:
-                    raise TargetScopeError("Target port must be between 1 and 65535.")
-                host = normalize_target(parsed.hostname)
-            except ValueError as exc:
-                if isinstance(exc, TargetScopeError):
-                    raise
-                raise TargetScopeError(f"Host and port target is malformed: {exc}") from exc
+        """Legacy adapter boundary. A flag or permissive policy cannot widen it."""
+        if not isinstance(value, str) or not value.isascii():
+            raise TargetScopeError("Target is outside configured scope. Use loopback only.")
+        if value == "::1":
+            host = value
         else:
-            host = normalize_target(raw)
-        if require_resolution:
-            self.resolve_and_validate(host)
-        else:
-            self.validate(host)
-        return raw
+            match = re.fullmatch(
+                r"(?:(?:http|https)://)?(127[.]0[.]0[.]1|localhost|\[::1\])(?::([0-9]{1,5}))?/?",
+                value, re.IGNORECASE,
+            )
+            if not match:
+                raise TargetScopeError("Target is outside configured scope. Use loopback only.")
+            host = match[1].strip("[]")
+            if match[2] and not 1 <= int(match[2]) <= 65535:
+                raise TargetScopeError("Target port must be between 1 and 65535.")
+        self.resolve_and_validate(host)
+        return value
 
     def validate_url(self, value):
         """Authorize an HTTP(S) endpoint by its hostname and return its origin."""
         endpoint = normalize_http_url(value)
-        self.validate(endpoint["host"])
+        self.validate(require_loopback(endpoint["host"]))
         return endpoint["url"]
 
 
+class LoopbackScope(TargetScope):
+    """Fixed live policy with optional additional restrictions from old settings."""
+
+    def validate(self, value):
+        return super().validate(require_loopback(value))
+
+
 def local_only_scope():
-    """Return the safe default scope used by direct adapter/executor APIs."""
-    return TargetScope(True, LOCAL_ONLY_TARGETS)
+    return LoopbackScope(True, LOCAL_ONLY_TARGETS)

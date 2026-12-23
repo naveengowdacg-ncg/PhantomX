@@ -170,7 +170,7 @@ def test_profile_aliases_and_tool_enable_settings_control_downstream(
     assert "nikto" not in called
 
 
-def test_authorized_subfinder_host_can_be_http_probed_and_assessed():
+def test_allowlisted_discovery_cannot_authorize_an_external_followup():
     def handle(tool, target):
         if tool["name"] == "subfinder":
             finding = Finding(
@@ -192,13 +192,13 @@ def test_authorized_subfinder_host_can_be_http_probed_and_assessed():
     engine, executor, _ = make_engine(
         tools,
         handle,
-        TargetScope(True, ["lab.test", "*.lab.test"]),
+        TargetScope(True, ["127.0.0.1", "*.lab.test"]),
     )
-    session = engine.run(Session(target="lab.test", profile="standard"))
+    session = engine.run(Session(target="127.0.0.1", profile="standard"))
 
-    assert ("httpx", "api.lab.test") in executor.calls
-    assert ("whatweb", "https://api.lab.test:8443") in executor.calls
-    assert not any("Scope denied" in note for note in session.notes)
+    assert ("httpx", "api.lab.test") not in executor.calls
+    assert all(target == "127.0.0.1" for _, target in executor.calls)
+    assert any("Scope denied" in note and "api.lab.test" in note for note in session.notes)
 
 
 def test_out_of_scope_subfinder_host_is_skipped_with_visible_reason():
@@ -214,9 +214,9 @@ def test_out_of_scope_subfinder_host_is_skipped_with_visible_reason():
     engine, executor, logger = make_engine(
         [make_tool("subfinder", "recon"), make_tool("httpx", "recon")],
         handle,
-        TargetScope(True, ["lab.test"]),
+        TargetScope(True, ["127.0.0.1"]),
     )
-    session = engine.run(Session(target="lab.test", profile="standard"))
+    session = engine.run(Session(target="127.0.0.1", profile="standard"))
 
     assert ("httpx", "outside.test") not in executor.calls
     assert any("Scope denied" in note and "outside.test" in note for note in session.notes)

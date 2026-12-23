@@ -6,7 +6,7 @@ import time
 from urllib.parse import urlsplit
 
 from core.models import Endpoint, ToolResult
-from core.scope import TargetScopeError, normalize_http_url, normalize_target
+from core.scope import TargetScopeError, normalize_http_url, normalize_target, require_loopback
 from analysis.decision_engine import DecisionEngine
 from analysis.correlation import CorrelationEngine
 from analysis.asset_intelligence import AssetIntelligenceBuilder
@@ -295,6 +295,7 @@ class WorkflowEngine:
                     "No scope validator is configured; discovered hosts must match the session target."
                 )
 
+        require_loopback(approved_host)
         if endpoint:
             default_port = 443 if endpoint["scheme"] == "https" else 80
             authority_host = f"[{approved_host}]" if ":" in approved_host else approved_host
@@ -485,6 +486,7 @@ class WorkflowEngine:
         )
 
         try:
+            session.target = require_loopback(session.target)
             if self.scope is not None:
                 session.target = self.scope.validate(session.target)
             else:

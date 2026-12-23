@@ -146,6 +146,9 @@ class _Layout:
         elif summary["incomplete_count"]:
             self.paragraph("Coverage is incomplete. Check run history for gaps before closing this review.",
                            color=_SEVERITY["medium"], bold=True)
+        if summary.get("local_outcomes"):
+            self.paragraph(self.reporter.local_summary(summary), 11, _TEAL, True)
+            return
         self.paragraph(f"Findings from multiple sources  {summary['multi_source_count']}  |  "
                        "Record matches do not independently verify a finding.", 10, _MUTED)
 
@@ -159,7 +162,9 @@ class _Layout:
         self.rect(_LEFT, self.y + 2, 4, 11, color)
         score = self.reporter.score_label(finding.score)
         formatted = score if score == "n/a" else f"{score} of 100"
-        self.paragraph(f"{number:02d}   /   {severity.upper()}    |    Score {formatted}",
+        local = self.reporter.local_outcome(entry)
+        heading = local.upper() if local else f"{severity.upper()}    |    Score {formatted}"
+        self.paragraph(f"{number:02d}   /   {heading}",
                        10, color, True, indent=10, gap=3)
         self.paragraph(finding.title, 14, _NAVY, True)
         sources = ", ".join(entry["sources"]) or "unknown"

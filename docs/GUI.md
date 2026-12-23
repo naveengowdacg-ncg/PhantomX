@@ -8,17 +8,27 @@ From the PhantomX project folder, run:
 python gui.py
 ~~~
 
-The GUI uses the existing PhantomX application, workflow, tool registry, scope validation, result models, and reporter. Findings come from actual scanner runs; the interface does not insert sample scan results.
+Choose **Loopback only** and select `127.0.0.1`, `localhost` or `::1`.
+The local edition has no remote-target or external scanner controls.
 
-## Workflow
+## Check this computer
 
-1. Enter a hostname or IP address as the target.
-2. Add the host/IP/CIDR entries that authorize the scan. Scope-required is enabled by default. Validate the target before starting.
-3. Save the authorized scope to config/settings.json when it should persist for later runs.
-4. Choose a scan profile and the tools for this run. The tool panel shows local availability from PATH and required input files.
-5. Start the run. Progress and per-tool status update while the backend runs. Cancel stops the active workflow.
+1. Pick **standard**, **privacy**, **full** or **demo**. Changing profiles
+   resets the selected checks.
+2. Select individual checks for this run. **Save preset** remembers the
+   selection until the window closes. Choose a saved preset and click
+   **Remove** to forget it. **Reset** restores the selected profile.
+3. Click **Run local checks**. **Activity** tracks progress. Cancel stops
+   after the current check. **Tool runs** identifies incomplete results.
+4. In **Findings**, filter by **Review**, **Pass** or **Recorded**.
+   Select **Remediation** to see actions for flagged checks.
 
-Tool availability is checked on the computer running the GUI. Installing Linux scanners inside Kali does not make them available to a Windows GUI process. To run the GUI on Windows, install the selected Windows-compatible tools there or add a supported remote runtime before treating Kali tools as available.
+## Demonstrate a change
+
+Select **demo** and run **baseline**. Change **Lab setup** to **protected**
+and run again. Open **Compare**. Three rows should change from Review to
+Pass. Both runs use a temporary HTTP fixture on this computer. The exercise
+does not modify other services.
 
 ## Review saved results offline
 
@@ -29,8 +39,8 @@ hides the setup panel. **Show setup** restores it.
 
 In **Findings**, choose a **Review profile**. **Summary** shows totals and run
 outcomes and selects Summary JSON as the export format. **Remediation** groups
-recommendations by source and hides informational findings unless their verification
-states conflict. **Evidence** includes every group and its individual detections.
+recommendations by source. It includes flagged local checks, scored issues and
+verification conflicts. **Evidence** includes every group and its individual detections.
 
 Search titles and sources, then use **Show** to select a severity, **Shared**
 for matches across multiple sources or **Conflicts** for different verification

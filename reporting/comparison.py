@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from ipaddress import ip_address
 
 from reporting.health import status_name
+from reporting.reporter import Reporter
 from reporting.review import SessionReview, single_line
 
 
@@ -86,6 +87,9 @@ def _matches(view, other_index):
 
 
 def _rating(view, index):
+    local = Reporter.local_outcome(view.entries[index])
+    if local:
+        return local.title()
     level, _, _, _, score = view.rows[index]
     return f"{level.title()} · {score}"
 

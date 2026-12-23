@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.local_checks import LocalChecks
 from core.models import Finding, Session, ToolResult
 from core.storage import SQLiteSessionStore
 from gui import PhantomXGUI
@@ -38,6 +39,7 @@ def window(desktop, tmp_path):
         tool_preflight=SimpleNamespace(inspect=lambda *args, **kwargs: []),
         reporter=Reporter(tmp_path), storage=SQLiteSessionStore(":memory:"),
     )
+    backend.checks = LocalChecks(backend)
     try:
         yield PhantomXGUI(root, backend)
         assert not errors
@@ -174,3 +176,58 @@ def test_comparison_reset_and_filtered_run_numbers(window, tmp_path, monkeypatch
     window._populate_session(earlier)
     assert panel.comparison is None and not panel.tree.get_children()
     assert panel.export.instate(("disabled",))
+
+
+def test_loopback_profiles_real_checks_and_comparison(desktop, tmp_path, monkeypatch):
+    from main import App
+
+    monkeypatch.chdir(tmp_path)
+    root = tk.Toplevel(desktop)
+    root.withdraw()
+    backend = App()
+    panel = PhantomXGUI(root, backend)
+
+    def run():
+        panel.start_button.invoke()
+        deadline = time.monotonic() + 5
+        while panel.run_thread and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        assert panel.run_thread is None
+        assert panel.target_entry.instate(("readonly",))
+        assert panel.profile_combo.instate(("readonly",))
+
+    try:
+        assert set(panel.target_entry["values"]) == {"localhost", "127.0.0.1", "::1"}
+        panel.target_var.set("example.test")
+        run()
+        assert backend.storage.count() == 0
+        panel.target_var.set("127.0.0.1")
+        panel.profile_var.set("demo")
+        panel._profile_changed()
+        assert panel._selected_names() == {"demo"}
+        run()
+        assert panel.review.summary["local_outcomes"]["review"] == 3
+        panel.scenario_var.set("protected")
+        run()
+        assert panel.review.summary["local_outcomes"]["pass"] == 3
+        assert backend.storage.count() == 2
+        panel.comparison.refresh()
+        assert panel.comparison.comparison.counts["Changed"] == 3
+        panel.profile_var.set("privacy")
+        panel._profile_changed()
+        assert panel._selected_names() == {"privacy", "history"}
+        assert not panel.lab_options.winfo_manager()
+        monkeypatch.setattr("gui.simpledialog.askstring", lambda *a, **kw: "exam")
+        panel.preset_button.invoke()
+        assert backend.checks.presets["exam"] == ("privacy", "history")
+        panel.preset_button.invoke()
+        assert "exam" not in backend.checks.presets
+    finally:
+        for timer in root.tk.call("after", "info"):
+            root.after_cancel(timer)
+        root.destroy()
+        backend.storage.close()
+        for handler in list(backend.logger.handlers):
+            backend.logger.removeHandler(handler)
+            handler.close()

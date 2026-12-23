@@ -30,47 +30,25 @@ configured Ruff or mypy job in the repository.
 
 ## Target rejected
 
-Use a hostname or IP without a URL path, shell characters, credentials, or
-whitespace. By default only `127.0.0.1`, `localhost`, and `::1` are authorized.
-Add other hosts, CIDRs, or wildcard DNS suffixes to `authorized_targets` only
-when authorized to assess them. Keep `scope_required` enabled.
+Use `127.0.0.1`, `localhost` or `::1` without a port or URL. A LAN address
+belongs outside this application. The additional scope list can restrict
+these choices. For `localhost`, include both `localhost` and `127.0.0.1`.
+There is no DNS lookup or switch for enabling remote targets.
 
-For an active scan, each resolved IP address must also match an authorized IP or
-CIDR. If a configured hostname resolves outside that address scope, add only the
-authorized address/network or use the correct lab DNS configuration. PhantomX does
-not pin the checked resolution into third-party scanner processes.
+## Check unavailable
 
-## Tool unavailable or misconfigured
-
-Run `preflight`. It only checks registry structure, executable lookup, and
-required files; it does not invoke scanners. Install the missing system tool or
-correct its `executable`, `args`, `timeout`, and `required_files` fields in
-`config/tools.json`. Gobuster's default wordlist path is Kali-specific. `profile_modes`
-and `profile_args` are optional and validated by preflight.
-
-## Unexpected process status
-
-Use `results <tool>` to inspect status, return code, duration and recorded findings.
-The raw JSON archive includes captured stdout and stderr.
-A nonzero code is not automatically a scan failure or success.
-Nikto code 1 is accepted only when its output contains the completion summary
-and stderr is empty; its reported item count may differ from normalized findings
-because summary/progress lines are not findings. Timed-out results preserve
-partial output. Retries default to zero; process-launch retries and explicitly
-configured timeout retries are limited to three.
-
-Captured stdout and stderr are each capped at 1 MiB by default. `output_limited`
-means retained output is incomplete. Press Ctrl+C during a workflow to request
-cancellation; PhantomX preserves captured output and attempts to stop scanner child
-processes. A tool timeout must be between 1 and 3,600 seconds.
-
-## No downstream web scan
-
-Downstream work requires successful discovery and a valid HTTP(S) endpoint. The
-endpoint host is checked against the allowlist again. `passive` intentionally
-does not probe discovered endpoints; `stealth` performs only a single-target
-HTTPX metadata check and never launches web follow-up. `standard`, `full`, and
-`aggressive` have broader selection as documented in the README.
+- If no profile appears, verify that `allowed_profiles` includes at least one
+  of `standard`, `privacy`, `demo` or `full` and includes `default_profile`.
+- If the IPv6 fixture cannot bind, select `127.0.0.1`. The HTTP exercise
+  requires permission to create two sockets on loopback. The standard
+  profile and saved-session review remain available without sockets.
+- Use `health incomplete` for missing coverage. A successful run can still
+  contain items marked Review. Choose a matching earlier profile for comparisons.
+- A missing, linked or unreadable program file leaves the fingerprint run
+  incomplete. Check that the project directory contains the original files.
+- `preflight` reports legacy tool availability. External executables have no
+  role in the local profiles. Older sessions may contain skipped or timed-out
+  runs. Their saved statuses remain available for review.
 
 ## Reports and session history
 

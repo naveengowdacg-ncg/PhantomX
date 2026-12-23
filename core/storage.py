@@ -164,3 +164,8 @@ class SQLiteSessionStore:
     def count(self):
         with self._connect() as db:
             return db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+
+    def quick_check(self):
+        """Check database consistency without returning payloads or error details."""
+        with self._connect() as db:
+            return db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"

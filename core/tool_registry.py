@@ -3,11 +3,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 class ToolRegistry:
-    def __init__(self, path: str = "config/tools.json"):
+    def __init__(self, path: str = "config/tools.json", *, create=True):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.load_error = None
         if not self.path.exists():
+            if not create:
+                self.data = {"tools": []}
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             self._save({"tools": []})
         self.data = self._load()
 

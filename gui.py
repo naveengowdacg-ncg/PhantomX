@@ -8,11 +8,11 @@ import tempfile
 import threading
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from comparison_panel import ComparisonPanel
-from core.models import Session
-from core.scope import TargetScope
+from core.local_checks import CHECKS, DESCRIPTIONS, PROFILES, SCENARIOS, available_profiles, default_profile
+from core.scope import LOCAL_ONLY_TARGETS, LoopbackScope, require_loopback
 from core.settings import load_settings
 from main import App
 from reporting.health import session_health
@@ -38,7 +38,7 @@ def validate_scope_configuration(settings, scope_required, authorized_targets):
 def build_scope(settings, target, scope_required, authorized_targets):
     """Build a real TargetScope and validate a target against it."""
     validated = validate_scope_configuration(settings, scope_required, authorized_targets)
-    scope = TargetScope(validated["scope_required"], validated["authorized_targets"])
+    scope = LoopbackScope(validated["scope_required"], validated["authorized_targets"])
     return validated, scope, scope.validate(target)
 
 
@@ -55,30 +55,6 @@ class SelectedToolRegistry:
 
     def list(self):
         return self._tools
-
-
-class ObservedAdapterManager:
-    """Delegate to real adapters and publish their actual start/finish events."""
-
-    def __init__(self, delegate, event_queue):
-        self.delegate = delegate
-        self.events = event_queue
-        self.counter = 0
-        self.lock = threading.Lock()
-
-    def run(self, tool, target, *args, **kwargs):
-        with self.lock:
-            self.counter += 1
-            run_id = str(self.counter)
-        name = tool.get("name", "unknown") if isinstance(tool, dict) else "unknown"
-        self.events.put(("started", run_id, name, target))
-        try:
-            result = self.delegate.run(tool, target, *args, **kwargs)
-        except Exception as exc:
-            self.events.put(("failed", run_id, name, target, str(exc)))
-            raise
-        self.events.put(("finished", run_id, result))
-        return result
 
 
 class PhantomXGUI:
@@ -116,7 +92,7 @@ class PhantomXGUI:
         self.close_when_idle = False
         self.tool_vars = {}
         self.tool_checks = []
-        self.tool_status_labels = {}
+        self.cancel_event = threading.Event()
 
         self.root.title("PhantomX — Assessment Console")
         self.root.geometry("1280x830")
@@ -124,7 +100,6 @@ class PhantomXGUI:
         self.root.configure(background=self.COLORS["background"])
         self._style()
         self._build()
-        self._refresh_availability()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._drain_events)
 
@@ -178,7 +153,7 @@ class PhantomXGUI:
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 14))
         ttk.Label(header, text="PhantomX", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, text="ASSESSMENT WORKSPACE", style="Header.TLabel").pack(side="left", padx=(14, 0), pady=(8, 0))
+        ttk.Label(header, text="LOCAL DEFENSIVE CHECKS", style="Header.TLabel").pack(side="left", padx=(14, 0), pady=(8, 0))
         self.history_button = ttk.Button(header, text="Saved sessions", command=self._open_history)
         self.history_button.pack(side="right", padx=(14, 0))
         self.focus_button = ttk.Button(header, text="Focus review", state="disabled",
@@ -212,54 +187,54 @@ class PhantomXGUI:
         left.rowconfigure(2, weight=1)
 
         scope = self._panel(left, row=0, column=0, sticky="ew", pady=(0, 10))
-        ttk.Label(scope, text="Scope", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
-        ttk.Label(scope, text="Target host or IP").pack(anchor="w")
+        ttk.Label(scope, text="Loopback only", style="Section.TLabel").pack(side="left")
         self.target_var = tk.StringVar(value="127.0.0.1")
-        self.target_entry = ttk.Entry(scope, textvariable=self.target_var)
-        self.target_entry.pack(fill="x", pady=(4, 8))
-        self.scope_required_var = tk.BooleanVar(value=self.backend.settings["scope_required"])
-        self.scope_check = ttk.Checkbutton(scope, text="Require target to match authorized list", variable=self.scope_required_var)
-        self.scope_check.pack(anchor="w", pady=(0, 8))
-        ttk.Label(scope, text="Hosts, IPs, CIDRs, or *.domain (one per line)", style="Muted.TLabel").pack(anchor="w")
-        self.authorized_text = tk.Text(scope, width=30, height=4, wrap="none", background=self.COLORS["field"], foreground=self.COLORS["text"], insertbackground=self.COLORS["accent"], relief="flat", padx=8, pady=7, font=("Consolas", 9))
-        self.authorized_text.pack(fill="x", pady=(4, 8))
-        self.authorized_text.insert("1.0", "\n".join(self.backend.settings.get("authorized_targets", [])))
-        scope_actions = ttk.Frame(scope, style="Panel.TFrame")
-        scope_actions.pack(fill="x")
-        self.validate_button = ttk.Button(scope_actions, text="Validate", command=self._validate_scope)
-        self.validate_button.pack(side="left")
-        self.save_scope_button = ttk.Button(scope_actions, text="Save scope", command=self._save_scope)
-        self.save_scope_button.pack(side="left", padx=(7, 0))
+        self.target_entry = ttk.Combobox(scope, textvariable=self.target_var, state="readonly",
+                                         values=LOCAL_ONLY_TARGETS, width=16)
+        self.target_entry.pack(side="right")
 
         profile = self._panel(left, row=1, column=0, sticky="ew", pady=(0, 10))
-        ttk.Label(profile, text="Assessment profile", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
-        self.profile_var = tk.StringVar(value=self.backend.settings["default_profile"])
-        self.profile_combo = ttk.Combobox(profile, textvariable=self.profile_var, state="readonly", values=self.backend.settings["allowed_profiles"])
-        self.profile_combo.pack(fill="x")
+        menu = ttk.Frame(profile, style="Panel.TFrame")
+        menu.pack(fill="x")
+        ttk.Label(menu, text="Local profile", style="Section.TLabel").pack(side="left")
+        enabled = available_profiles(self.backend.settings)
+        self.profile_var = tk.StringVar(value=default_profile(self.backend.settings))
+        self.profile_combo = ttk.Combobox(menu, textvariable=self.profile_var, state="readonly",
+                                          values=enabled, width=16)
+        self.profile_combo.pack(side="right")
         self.profile_combo.bind("<<ComboboxSelected>>", self._profile_changed)
-        self.profile_description = ttk.Label(profile, text="", style="Muted.TLabel", wraplength=310, justify="left")
-        self.profile_description.pack(anchor="w", pady=(7, 0))
-        self._profile_changed()
+        self.profile_description = ttk.Label(profile, style="Muted.TLabel", wraplength=295, justify="left")
+        self.profile_description.pack(anchor="w", pady=(6, 0))
 
-        tools_panel = self._panel(left, row=2, column=0, sticky="nsew", pady=(0, 10))
-        tools_panel.columnconfigure(0, weight=1)
-        tools_panel.rowconfigure(1, weight=1)
-        tool_header = ttk.Frame(tools_panel, style="Panel.TFrame")
-        tool_header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(tool_header, text="Tools", style="Section.TLabel").pack(side="left")
-        self.refresh_button = ttk.Button(tool_header, text="Refresh", command=self._refresh_availability)
-        self.refresh_button.pack(side="right")
-        self.tools_frame = ttk.Frame(tools_panel, style="Panel.TFrame")
-        self.tools_frame.grid(row=1, column=0, sticky="nsew")
-        self._build_tool_rows()
+        checks = self._panel(left, row=2, column=0, sticky="ew")
+        actions = ttk.Frame(checks, style="Panel.TFrame")
+        actions.pack(fill="x", pady=(0, 6))
+        self.selection_label = ttk.Label(actions, style="Section.TLabel")
+        self.selection_label.pack(side="left")
+        self.reset_button = ttk.Button(actions, text="Reset", command=self._profile_changed)
+        self.reset_button.pack(side="right")
+        self.preset_button = ttk.Button(actions, text="Save preset", command=self._edit_preset)
+        self.preset_button.pack(side="right", padx=(0, 6))
+        for name, label in CHECKS.items():
+            if any(name in PROFILES[key] for key in enabled):
+                variable = tk.BooleanVar()
+                self.tool_vars[name] = variable
+                widget = ttk.Checkbutton(checks, text=label, variable=variable, command=self._selection_summary)
+                widget.pack(anchor="w", pady=1)
+                self.tool_checks.append(widget)
+        self.scenario_var = tk.StringVar(value="baseline")
+        self.lab_options = ttk.Frame(profile, style="Panel.TFrame")
+        ttk.Label(self.lab_options, text="Lab setup", style="Section.TLabel").pack(side="left")
+        self.scenario_combo = ttk.Combobox(self.lab_options, values=SCENARIOS,
+                                           textvariable=self.scenario_var, width=16, state="readonly")
+        self.scenario_combo.pack(side="right")
+        self._profile_changed()
         run_panel = self._panel(self.sidebar, row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.progress = ttk.Progressbar(run_panel, mode="indeterminate")
-        self.progress.pack(fill="x", pady=(0, 8))
-        self.start_button = ttk.Button(run_panel, text="Start assessment", style="Accent.TButton", command=self._start_assessment)
+        self.start_button = ttk.Button(run_panel, text="Run local checks", style="Accent.TButton", command=self._start_assessment)
         self.start_button.pack(fill="x")
-        self.cancel_button = ttk.Button(run_panel, text="Cancel running tools", style="Danger.TButton", command=self._cancel_assessment, state="disabled")
-        self.cancel_button.pack(fill="x", pady=(7, 0))
-        self.status_label = ttk.Label(run_panel, text="Set an authorized target, then start.", style="Muted.TLabel", wraplength=310, justify="left")
+        self.cancel_button = ttk.Button(run_panel, text="Cancel checks", style="Danger.TButton", command=self._cancel_assessment, state="disabled")
+        self.status_label = ttk.Label(run_panel, text="Ready to check this computer.", style="Muted.TLabel", wraplength=310, justify="left")
         self.status_label.pack(anchor="w", pady=(9, 0))
 
         right = ttk.Frame(content)
@@ -285,10 +260,10 @@ class PhantomXGUI:
             values=tuple(name.title() for name in SessionReview.PROFILES),
         )
         self.review_combo.pack(side="left", padx=(10, 0))
-        self.session_label = ttk.Label(overview, text="Open a saved session to review findings.",
+        self.session_label = ttk.Label(overview, text="Run local checks or open a saved session.",
                                       style="Section.TLabel", anchor="w", width=1)
         self.session_label.pack(fill="x")
-        self.overview_label = ttk.Label(overview, text="Filter by severity or search by finding and source.",
+        self.overview_label = ttk.Label(overview, text="Choose demo to compare baseline and protected HTTP responses.",
                                        style="Muted.TLabel", anchor="w", width=1)
         self.overview_label.pack(fill="x", pady=(4, 0))
         overview.bind("<Configure>", self._wrap_overview)
@@ -302,9 +277,10 @@ class PhantomXGUI:
         self.search_box = ttk.Entry(filters, textvariable=self.search_var, width=12)
         self.search_box.pack(side="left", fill="x", expand=True, padx=(7, 10))
         ttk.Label(filters, text="Show").pack(side="left")
-        choices = ("All", *(level.title() for level in Reporter.SEVERITIES), "Shared", "Conflicts")
-        ttk.Combobox(filters, values=choices, textvariable=self.filter_var,
-                     width=13, state="readonly").pack(side="left", padx=7)
+        self.severity_choices = ("All", *(level.title() for level in Reporter.SEVERITIES), "Shared", "Conflicts")
+        self.result_filter = ttk.Combobox(filters, values=self.severity_choices, textvariable=self.filter_var,
+                                          width=13, state="readonly")
+        self.result_filter.pack(side="left", padx=7)
         ttk.Button(filters, text="Reset", command=self._reset_filters).pack(side="left")
         self.match_label = ttk.Label(filters, text="", style="Muted.TLabel", width=14, anchor="e")
         self.match_label.pack(side="right")
@@ -312,7 +288,7 @@ class PhantomXGUI:
             findings_page,
             ("severity", "title", "source", "count", "score"),
             ("Severity", "Finding", "Source", "Detections", "Score"),
-            (95, 220, 155, 100, 80),
+            (95, 205, 130, 98, 72),
             2,
         )
         self.findings_tree.configure(height=5)
@@ -320,6 +296,7 @@ class PhantomXGUI:
         for name in ("count", "score"):
             self.findings_tree.column(name, anchor="center")
         for level, color in {
+            "review": self.COLORS["warning"], "pass": self.COLORS["accent"],
             "critical": "#ff8e98", "high": "#ffac80", "medium": "#efce7b",
             "low": self.COLORS["accent"], "info": "#98c8ff", "unknown": self.COLORS["muted"],
         }.items():
@@ -398,11 +375,14 @@ class PhantomXGUI:
         self.export_button.pack(side="left", padx=(8, 0))
         self.summary_label = ttk.Label(footer, text="No assessment results loaded.", style="Header.TLabel")
         self.summary_label.pack(side="right")
-        self.controls = [
-            self.target_entry, self.scope_check, self.authorized_text,
-            self.validate_button, self.save_scope_button, self.profile_combo,
-            self.history_button, self.refresh_button, *self.tool_checks,
-        ]
+        self.controls = [self.history_button, self.reset_button, self.preset_button, *self.tool_checks]
+        self._set_details(
+            "Your first local review\n\n"
+            "1. Select a profile and run the checks.\n"
+            "2. Choose Remediation to see items that need attention.\n"
+            "3. Use Tool runs to see whether each check completed.\n\n"
+            "For a live demo, select demo and run baseline, then protected. Open Compare to see the changes."
+        )
 
     def _tree(self, parent, columns, headings, widths, row):
         frame = ttk.Frame(parent, style="Panel.TFrame")
@@ -429,143 +409,64 @@ class PhantomXGUI:
                        xscrollcommand=lambda a, b: update_bar(horizontal, a, b))
         return tree
 
-    def _availability(self):
-        tools = []
-        for configured in self.backend.registry.list():
-            if isinstance(configured, dict):
-                item = copy.deepcopy(configured)
-                item["enabled"] = True
-                tools.append(item)
-        result = self.backend.tool_preflight.inspect(
-            tools,
-            registry_error=getattr(self.backend.registry, "load_error", None),
-        )
-        return {item["name"]: item for item in result}
-
-    def _build_tool_rows(self):
-        availability = self._availability()
-        for row, tool in enumerate(self.backend.registry.list()):
-            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-                continue
-            name = tool["name"]
-            variable = tk.BooleanVar(value=bool(tool.get("enabled", True)))
-            self.tool_vars[name] = variable
-            check = ttk.Checkbutton(self.tools_frame, text=name, variable=variable, command=self._selection_summary)
-            check.grid(row=row, column=0, sticky="w", pady=2)
-            self.tool_checks.append(check)
-            status = availability.get(name, {}).get("status", "unknown")
-            label, color = {
-                "ready": ("ready", self.COLORS["accent"]),
-                "unavailable": ("missing", self.COLORS["warning"]),
-            }.get(status, (status, self.COLORS["danger"]))
-            shown = ttk.Label(self.tools_frame, text=label, style="Muted.TLabel", foreground=color)
-            shown.grid(row=row, column=1, sticky="e", padx=(8, 0))
-            self.tool_status_labels[name] = shown
-        self.tools_frame.columnconfigure(0, weight=1)
-
-    def _refresh_availability(self):
-        for name, label in self.tool_status_labels.items():
-            item = self._availability().get(name)
-            if item is None:
-                label.configure(text="unknown", foreground=self.COLORS["muted"])
-            elif item["status"] == "ready":
-                label.configure(text="ready", foreground=self.COLORS["accent"])
-            elif item["status"] == "unavailable":
-                label.configure(text="missing", foreground=self.COLORS["warning"])
+    def _edit_preset(self):
+        checks = self.backend.checks
+        key = self.profile_var.get()
+        try:
+            if key in checks.presets:
+                checks.remove_preset(key)
+                self.profile_var.set(default_profile(self.backend.settings))
+                self._set_status("Temporary preset removed.")
             else:
-                label.configure(text=item["status"], foreground=self.COLORS["danger"])
-        self._set_status("Tool availability refreshed from configured executables.", "muted")
+                name = simpledialog.askstring("Temporary preset", "Choose a name for this session.",
+                                              parent=self.root)
+                if not name:
+                    return
+                checks.add_preset(name, self._selected_names())
+                self.profile_var.set(name)
+                self._set_status("Preset available until you close this window.", "success")
+        except ValueError as error:
+            self._set_status(str(error), "warning")
+            return
+        self.profile_combo.configure(values=(*available_profiles(self.backend.settings), *checks.presets))
+        self._profile_changed()
 
     def _profile_changed(self, _event=None):
-        self.profile_description.configure(
-            text=self.backend.workflow.PROFILE_SEMANTICS.get(
-                self.profile_var.get(),
-                "Run the selected tools.",
-            )
-        )
+        key = self.profile_var.get()
+        custom = self.backend.checks.presets
+        chosen = PROFILES.get(key, custom.get(key, ()))
+        self.preset_button.configure(text="Remove" if key in custom else "Save preset")
+        for name, variable in self.tool_vars.items():
+            variable.set(name in chosen)
+        self._selection_summary()
 
     def _selection_summary(self):
-        count = len(self._selected_names())
-        self.summary_label.configure(text="{} tool{} selected".format(count, "" if count == 1 else "s"))
+        names = self._selected_names()
+        self.selection_label.configure(text=f"Checks   {len(names)} / {len(self.tool_vars)}")
+        if "demo" in names:
+            self.lab_options.pack(fill="x", pady=(7, 0))
+        else:
+            self.lab_options.pack_forget()
+        key = self.profile_var.get()
+        if not names:
+            text = "Select a check or enable a local profile in settings."
+        elif names == set(PROFILES.get(key, ())):
+            text = DESCRIPTIONS[key]
+        elif "demo" in names:
+            text = "Custom selection including the temporary HTTP lab."
+        else:
+            text = "Custom selection. No network activity."
+        self.profile_description.configure(text=text)
 
     def _selected_names(self):
-        return {name for name, variable in self.tool_vars.items() if variable.get()}
-    def _scope_values(self, require_target):
-        lines = self.authorized_text.get("1.0", "end-1c").splitlines()
-        entries = [line.strip() for line in lines if line.strip()]
-        settings = validate_scope_configuration(
-            self.backend.settings,
-            self.scope_required_var.get(),
-            entries,
-        )
-        scope = TargetScope(settings["scope_required"], settings["authorized_targets"])
-        text = self.target_var.get().strip()
-        target = None
-        addresses = ()
-        if require_target or text:
-            if not text:
-                raise ValueError("Enter a target host or IP address.")
-            target = scope.validate(text)
-            addresses = scope.resolve_and_validate(target)
-        return settings, scope, target, addresses
-
-    def _apply_scope(self, require_target):
-        settings, scope, target, addresses = self._scope_values(require_target)
-        self.backend.settings.update(settings)
-        self.backend.scope = scope
-        self.backend.executor.scope = scope
-        self.backend.workflow.scope = scope
-        if target:
-            self.target_var.set(target)
-            self.backend.target = target
-        return settings, scope, target, addresses
-
-    def _validate_scope(self):
-        try:
-            _settings, _scope, target, addresses = self._apply_scope(True)
-        except Exception as exc:
-            self._set_status("Scope rejected: {}".format(exc), "danger")
-            return
-        self._set_status(
-            "Scope valid for {}. Resolved addresses: {}".format(target, ", ".join(addresses)),
-            "success",
-        )
-
-    def _save_scope(self):
-        temporary = None
-        try:
-            settings, scope, target, addresses = self._scope_values(False)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                prefix="settings-",
-                suffix=".tmp",
-                dir=str(SETTINGS_FILE.parent),
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                json.dump(settings, handle, indent=2)
-                handle.write("\n")
-            os.replace(temporary, SETTINGS_FILE)
-            self.backend.settings.update(settings)
-            self.backend.scope = scope
-            self.backend.executor.scope = scope
-            self.backend.workflow.scope = scope
-            if target:
-                self.backend.target = target
-            self._set_status("Saved scope settings to {}.".format(SETTINGS_FILE), "success")
-        except Exception as exc:
-            self._set_status("Could not save scope: {}".format(exc), "danger")
-        finally:
-            if temporary is not None and temporary.exists():
-                temporary.unlink()
+        return {name for name, var in self.tool_vars.items() if var.get()}
 
     def _set_controls_enabled(self, enabled):
         state = "normal" if enabled else "disabled"
         for widget in self.controls:
             widget.configure(state=state)
-        self.profile_combo.configure(state="readonly" if enabled else "disabled")
-        self.refresh_button.configure(state=state)
+        for menu in (self.profile_combo, self.target_entry, self.scenario_combo):
+            menu.configure(state="readonly" if enabled else "disabled")
         self.start_button.configure(state=state)
         self.focus_button.configure(state="normal" if enabled and self.current_session else "disabled")
         self.export_button.configure(
@@ -573,76 +474,54 @@ class PhantomXGUI:
         )
 
     def _start_assessment(self):
-        if self.run_thread and self.run_thread.is_alive():
+        if self.run_thread or self.exporting:
             return
-        profile = self.profile_var.get().strip()
-        if profile not in self.backend.settings["allowed_profiles"]:
-            self._set_status("That profile is not enabled in settings.", "danger")
-            return
-        try:
-            _settings, _scope, target, addresses = self._apply_scope(True)
-        except Exception as exc:
-            self._set_status("Assessment not started: {}".format(exc), "danger")
-            return
+        profile = self.profile_var.get()
+        scenario = self.scenario_var.get()
         selected = self._selected_names()
         if not selected:
-            self._set_status("Select at least one tool to run.", "warning")
+            self._set_status("Select at least one available check.", "warning")
             return
-
-        session = Session(target, profile)
-        workflow = self.backend.workflow
-        original_registry = workflow.registry
-        original_manager = workflow.adapter_manager
-        original_spinner = workflow._show_loading
-        workflow.registry = SelectedToolRegistry(original_registry.list(), selected)
-        workflow.adapter_manager = ObservedAdapterManager(original_manager, self.events)
-        workflow._show_loading = lambda _message, stop_event: stop_event.wait()
+        try:
+            target = require_loopback(self.target_var.get())
+            self.backend.scope.resolve_and_validate(target)
+        except ValueError as exc:
+            self._set_status(str(exc), "danger")
+            return
+        self.cancel_event.clear()
         self.completed_runs = 0
-        for item in self.activity_tree.get_children():
-            self.activity_tree.delete(item)
+        self.activity_tree.delete(*self.activity_tree.get_children())
         self._set_controls_enabled(False)
-        self.cancel_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+        self.start_button.pack_forget()
+        self.progress.pack(fill="x", before=self.status_label, pady=(0, 4))
+        self.cancel_button.pack(fill="x", before=self.status_label)
         self.progress.start(12)
-        self.header_status.configure(text="Assessment running")
-        self._set_status(
-            "Starting {} profile for {} ({}).".format(profile, target, ", ".join(addresses)),
-            "muted",
-        )
+        self.header_status.configure(text="Checking")
+        self._set_status(f"Running {len(selected)} checks on {target}.", "muted")
 
-        def run_workflow():
-            error = None
+        def run_checks():
+            try:
+                session = self.backend.checks.run(target, profile, selected, scenario,
+                                                  cancel=self.cancel_event, emit=self.events.put)
+            except Exception as exc:
+                self.events.put(("complete", None, exc, None))
+                return
             save_error = None
             try:
-                workflow.run(session)
-                try:
-                    self.backend.storage.save(session)
-                except Exception as exc:
-                    save_error = exc
-                self.backend.last_session = session
-                self.backend.target = session.target
+                self.backend.storage.save(session)
             except Exception as exc:
-                error = exc
-            finally:
-                workflow.registry = original_registry
-                workflow.adapter_manager = original_manager
-                workflow._show_loading = original_spinner
-            self.events.put(("complete", session, error, save_error))
+                save_error = exc
+            self.events.put(("complete", session, None, save_error))
 
-        self.run_thread = threading.Thread(
-            target=run_workflow,
-            name="phantomx-workflow",
-            daemon=True,
-        )
+        self.run_thread = threading.Thread(target=run_checks, name="phantomx-local", daemon=True)
         self.run_thread.start()
 
     def _cancel_assessment(self):
-        if self.run_thread and self.run_thread.is_alive():
-            self.backend.workflow.cancel()
+        if self.run_thread:
+            self.cancel_event.set()
             self.cancel_button.configure(state="disabled")
-            self._set_status(
-                "Cancellation requested; waiting for active scanner processes to stop.",
-                "warning",
-            )
+            self._set_status("Stopping after the current check.", "warning")
 
     def _drain_events(self):
         try:
@@ -658,7 +537,6 @@ class PhantomXGUI:
                         iid=run_id,
                         values=(name, target, "running", "—"),
                     )
-                    self.cancel_button.configure(state="normal")
                     self._set_status("Running {} against {}.".format(name, target), "muted")
                 elif event[0] == "finished":
                     _kind, run_id, result = event
@@ -702,6 +580,9 @@ class PhantomXGUI:
     def _assessment_finished(self, session, error, save_error):
         self.run_thread = None
         self.progress.stop()
+        self.progress.pack_forget()
+        self.cancel_button.pack_forget()
+        self.start_button.pack(fill="x", before=self.status_label)
         self._set_controls_enabled(True)
         self.cancel_button.configure(state="disabled")
         if self.close_when_idle:
@@ -712,22 +593,23 @@ class PhantomXGUI:
             self._set_status("{}: {}".format(type(error).__name__, error), "danger")
             return
 
-        self.header_status.configure(text="Assessment complete")
+        self.backend.last_session = session
+        self.backend.target = session.target
+        incomplete = any(result.status != "success" for result in session.results)
+        self.header_status.configure(text="Incomplete" if incomplete else "Complete")
         self._populate_session(session)
-        finding_count = self.review.summary["raw_finding_count"]
+        review_count = sum(1 for _ in self.review.matching(profile="remediation"))
         if save_error:
             self._set_status(
                 "Assessment finished; history save failed: {}".format(save_error),
                 "warning",
             )
+        elif incomplete:
+            self._set_status("Incomplete checks. See Tool runs before drawing conclusions.", "warning")
         else:
-            self._set_status(
-                "Assessment complete for {}. {} findings recorded.".format(
-                    session.target,
-                    finding_count,
-                ),
-                "success",
-            )
+            total = len(session.results)
+            self._set_status(f"Completed {total} check{'s' if total != 1 else ''}. Items for review: {review_count}.",
+                             "warning" if review_count else "success")
 
     def _wrap_overview(self, event):
         width = max(200, event.width - 36)
@@ -825,6 +707,9 @@ class PhantomXGUI:
         review = SessionReview(self.backend.reporter, session)
         self.current_session = session
         self.review = review
+        self.result_filter.configure(values=(
+            ("All", "Review", "Pass", "Recorded") if review.summary.get("local_outcomes") else self.severity_choices
+        ))
         self.comparison.reset(session)
         self.health_rows = session_health(session)
         self.health_filter.configure(values=("All", "Incomplete", *review.summary["run_counts"]))
@@ -885,7 +770,7 @@ class PhantomXGUI:
         self._reset_filters()
 
     def _reset_filters(self):
-        self.sort_column = "score"
+        self.sort_column = "severity" if self.review and self.review.summary.get("local_outcomes") else "score"
         self.descending = True
         self.search_var.set("")
         self.filter_var.set("All")
@@ -903,7 +788,8 @@ class PhantomXGUI:
         tree.delete(*tree.get_children())
         columns = tree["columns"]
         position = columns.index(self.sort_column)
-        labels = ("Severity", "Finding", "Source", "Detections", "Score")
+        local = bool(self.review.summary.get("local_outcomes"))
+        labels = ("Result" if local else "Severity", "Finding", "Source", "Detections", "Score")
         for name, label in zip(columns, labels):
             arrow = (" ↓" if self.descending else " ↑") if name == self.sort_column else ""
             tree.heading(name, text=label + arrow)
@@ -913,6 +799,8 @@ class PhantomXGUI:
             if self.sort_column == "score":
                 return Reporter._numeric(self.review.entries[index]["finding"].score, -1)
             if self.sort_column == "severity":
+                if local:
+                    return Reporter.local_outcome(self.review.entries[index])
                 return Reporter.SEVERITIES.index(value)
             return value.casefold() if isinstance(value, str) else value
 
@@ -922,6 +810,9 @@ class PhantomXGUI:
         visible = sorted(matches, key=sort_key, reverse=self.descending)
         for index in visible:
             row = self.review.rows[index]
+            state = Reporter.local_outcome(self.review.entries[index])
+            if state:
+                row = (state, *row[1:])
             tree.insert("", "end", iid=str(index), values=row, tags=(row[0],))
         self.match_label.configure(text=f"{len(visible)} of {len(self.review.rows)}")
         if visible:
@@ -981,6 +872,9 @@ class PhantomXGUI:
         self.exporting = True
         self._set_controls_enabled(False)
         self.report_combo.configure(state="disabled")
+        self.start_button.pack_forget()
+        self.progress.pack(fill="x", before=self.status_label, pady=(0, 4))
+        self.cancel_button.pack(fill="x", before=self.status_label)
         self.progress.start(12)
         self._set_status("Exporting the entire session, including filtered findings.")
 
@@ -993,6 +887,9 @@ class PhantomXGUI:
     def _export_finished(self, outcomes):
         self.exporting = False
         self.progress.stop()
+        self.progress.pack_forget()
+        self.cancel_button.pack_forget()
+        self.start_button.pack(fill="x", before=self.status_label)
         self._set_controls_enabled(True)
         self.report_combo.configure(state="readonly")
         if self.close_when_idle:
@@ -1022,15 +919,15 @@ class PhantomXGUI:
         if self.run_thread and self.run_thread.is_alive():
             close = messagebox.askyesno(
                 "Assessment in progress",
-                "Cancel active scanner processes and close after they stop?",
+                "Stop after the current check and close?",
                 parent=self.root,
             )
             if not close:
                 return
             self.close_when_idle = True
-            self.backend.workflow.cancel()
+            self.cancel_event.set()
             self.cancel_button.configure(state="disabled")
-            self._set_status("Waiting for scanner processes to stop.", "warning")
+            self._set_status("Waiting for the active check to finish.", "warning")
             return
         self.root.destroy()
 
