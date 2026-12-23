@@ -1,0 +1,146 @@
+"""Exercise the real Tk review controls with an isolated, offline backend."""
+
+import json
+import time
+import tkinter as tk
+from tkinter import ttk
+from types import SimpleNamespace
+
+import pytest
+
+from core.models import Finding, Session, ToolResult
+from core.storage import SQLiteSessionStore
+from gui import PhantomXGUI
+from reporting.reporter import Reporter
+
+
+@pytest.fixture(scope="module")
+def desktop():
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        pytest.skip(f"Tk display unavailable ({error})")
+    root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def window(desktop, tmp_path):
+    root = tk.Toplevel(desktop)
+    root.withdraw()
+    errors = []
+    desktop.report_callback_exception = lambda *error: errors.append(error)
+    backend = SimpleNamespace(
+        settings={"scope_required": True, "allowed_profiles": ["review"], "default_profile": "review"},
+        registry=SimpleNamespace(list=lambda: []),
+        workflow=SimpleNamespace(PROFILE_SEMANTICS={}),
+        tool_preflight=SimpleNamespace(inspect=lambda *args, **kwargs: []),
+        reporter=Reporter(tmp_path), storage=SQLiteSessionStore(":memory:"),
+    )
+    try:
+        yield PhantomXGUI(root, backend)
+        assert not errors
+    finally:
+        for timer in root.tk.call("after", "info"):
+            root.after_cancel(timer)
+        backend.storage.close()
+        root.destroy()
+
+
+def sample():
+    findings = [
+        Finding("Retention", "policy", severity="high", score=77, source_tool="audit",
+                metadata={"verification_status": "reviewed"}),
+        Finding("Retention", "policy", severity="high", score=70, source_tool="records",
+                metadata={"verification_status": "pending"}),
+        Finding("Access review", "policy", severity="low", score=22, source_tool="audit"),
+    ]
+    result = ToolResult("audit", "policy", "archive.test", "", "", 0, findings=findings,
+                        stderr="raw message", duration_seconds=None)
+    return Session("archive.test", "review", results=[result])
+
+
+def children(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from children(child)
+
+
+def test_history_search_and_review_preserve_target(window):
+    original_target = window.target_var.get()
+    session = sample()
+    window.backend.storage.save(session)
+    window.backend.storage.save(Session("other.test", "review"))
+    window.history_button.invoke()
+    dialog = next(child for child in window.root.winfo_children() if isinstance(child, tk.Toplevel))
+    widgets = list(children(dialog))
+    search = next(child for child in widgets if isinstance(child, ttk.Entry))
+    search.insert(0, "ARCHIVE")
+    table = next(child for child in widgets if isinstance(child, ttk.Treeview))
+    assert len(table.get_children()) == 1
+    button = next(child for child in widgets
+                  if isinstance(child, ttk.Button) and child["text"] == "Open for review")
+    button.invoke()
+    window.root.update()
+    assert window.current_session.session_id == session.session_id
+    assert window.target_var.get() == original_target
+    assert not window.sidebar.winfo_manager()
+    window.focus_button.invoke()
+    assert window.sidebar.winfo_manager() == "grid"
+    assert window.match_label["text"] == "2 of 2"
+    assert "Verification states disagree" in window.details_text.get("1.0", "end")
+    window.filter_var.set("Conflicts")
+    assert window.match_label["text"] == "1 of 2"
+    window.search_var.set("absent")
+    assert "No matching findings" in window.details_text.get("1.0", "end")
+    window._reset_filters()
+    window._sort_findings("title")
+    first = window.findings_tree.get_children()[0]
+    assert window.findings_tree.set(first, "title") == "Access review"
+    window.runs_tree.selection_set(window.runs_tree.get_children()[0])
+    window.root.update()
+    assert "3 detections" in window.run_details["text"]
+    assert "raw message" not in window.run_details["text"]
+
+
+def test_review_profiles_switch_without_stale_evidence(window):
+    session = sample()
+    session.results[0].findings.append(Finding("Record", "policy", severity="info"))
+    window._populate_session(session)
+    window.filter_var.set("Shared")
+    assert window.match_label["text"] == "1 of 3"
+    window.review_profile.set("Summary")
+    window.root.update()
+    assert "Executive summary" in window.details_text.get("1.0", "end")
+    assert "Retention" not in window.details_text.get("1.0", "end")
+    assert window.report_var.get() == "Summary JSON"
+    window.review_profile.set("Remediation")
+    assert window.match_label["text"] == "2 of 3"
+    assert "Recommended actions" in window.details_text.get("1.0", "end")
+    window.review_profile.set("Evidence")
+    assert window.match_label["text"] == "3 of 3"
+    assert "Run 1" in window.details_text.get("1.0", "end")
+
+
+def test_gui_export_respects_raw_cancel_and_includes_filtered_results(window, tmp_path, monkeypatch):
+    window._populate_session(sample())
+    window.search_var.set("retention")
+    monkeypatch.setattr("gui.messagebox.askyesno", lambda *args, **kwargs: False)
+    window.report_var.set("Raw JSON archive")
+    window.export_button.invoke()
+    assert not window.exporting and not list(tmp_path.iterdir())
+    messages = []
+    monkeypatch.setattr("gui.messagebox.showinfo", lambda title, body, **kwargs: messages.append(body))
+    window.report_var.set("All review formats")
+    window.export_button.invoke()
+    assert window.exporting
+    until = time.monotonic() + 5
+    while window.exporting and time.monotonic() < until:
+        window.root.update()
+        time.sleep(0.01)
+    assert not window.exporting and len(messages) == 1
+    assert len(list(tmp_path.iterdir())) == 4
+    payload = json.loads(next(tmp_path.glob("summary_*.json")).read_text(encoding="utf-8"))
+    assert payload["report_summary"]["distinct_report_entry_count"] == 2
+    assert window.match_label["text"] == "1 of 2"

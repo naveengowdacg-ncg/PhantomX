@@ -10,7 +10,7 @@ PhantomX is a Python command-line framework for orchestrating authorized reconna
 - Adaptive assessment workflows: later stages can depend on earlier findings.
 - Configurable risk scoring and correlation.
 - Multiple assessment options/profiles.
-- Consolidated JSON, Markdown, HTML and PDF reporting with correlated findings and evidence.
+- Offline review with grouped findings, HTML, PDF, Markdown and two JSON export options.
 - Graceful failures, timeouts and execution logs.
 
 ## Quick start
@@ -176,17 +176,9 @@ its normalized inputs, weights, contribution breakdown, final score, and severit
 Observations always remain score `0` / `info`. A score describes PhantomX
 prioritization; it does not establish independent verification or exploitability.
 
-JSON reports preserve the full session data and evidence. Markdown and HTML summaries
-show up to five evidence records, with truncation called out and the complete evidence
-available in JSON. Human-readable reports remove URL credentials, query strings, and
-fragments from targets, endpoint metadata, and URLs embedded in scanner text. HTML and
-Markdown output escape untrusted report values. Report filenames are sanitized,
-bounded, and receive a stable hash suffix so distinct IDs remain distinct on
-case-insensitive filesystems as well as after sanitization.
-Malformed non-finite JSON values cause JSON export to fail rather than emit non-standard
-JSON.
-PDF reports contain the same grouped risk, tool outcome, verification, and evidence
-context; portable built-in fonts replace characters outside their supported subset.
+Open the HTML report offline and expand **Evidence and scoring** to inspect
+individual detections. Human-readable reports mark shortened evidence. The PDF
+uses built-in fonts and substitutes unsupported characters.
 
 Scanner process output remains available when parsing fails. Such results use the
 `parse_error` status and include a parser diagnostic alongside captured stdout and
@@ -207,9 +199,9 @@ a stable fingerprint while retaining their original finding ID and scanner
 provenance.
 
 The graph is part of the session payload and survives SQLite save/load. Older
-sessions without the graph continue to load; reports derive a fresh projection
-from their saved results. JSON contains the complete graph, while Markdown,
-HTML, and PDF use the same graph summary and bounded human-readable asset and
+sessions without the graph continue to load. Detailed reports derive a fresh
+projection from saved results. The raw JSON archive contains the complete graph.
+Markdown, HTML and PDF use the same graph summary and bounded human-readable asset and
 relationship lists. Endpoint identity keeps its path and excludes URL userinfo,
 query strings, and fragments; raw scanner evidence remains in the machine-readable
 session. Findings without a defensible asset link remain in the graph as
@@ -224,9 +216,47 @@ The graph does not verify vulnerabilities or compare graph changes across sessio
 
 ## Assessment history
 
-Completed assessments are saved in `data/phantomx.sqlite3`. Use `history [limit]` to
-list saved sessions and `load <session_id>` to restore one. The local database is
-intentionally excluded from Git; do not commit live assessment history.
+To review saved results offline, enter `load` in the CLI and choose a session
+by number, or enter `load <session_id>`.
+`history` lists the 20 most recent sessions by default. Use `history 500` for a longer
+list. Loading a session leaves the active target and scope unchanged.
+
+Use `review` for grouped findings, `review high` for one severity, or `review conflicts`
+for groups whose verification states disagree. Append text to search titles and
+sources, as in `review all certificate`. Filters affect only the view. All exports
+cover the entire loaded session.
+
+### Offline review profiles
+
+| Command | What you see |
+| --- | --- |
+| `review summary` | Severity totals, conflicts and run outcomes without individual records |
+| `review remediation` | Recommendations grouped by source, excluding informational findings unless their verification states conflict |
+| `review evidence` | Individual records, original run numbers and outcomes, verification states and scoring |
+
+Use `review evidence shared` to see findings reported by two or more named
+sources. Repeated detections from one source count once toward that threshold.
+The run numbers correspond to **Tool runs** in the GUI. In HTML, expand a
+finding and follow a run link to check its outcome. Source agreement alone
+does not confirm a finding. These review profiles only read the current session.
+
+### Export options
+
+Enter `report` to choose a format (default HTML), or use a command below.
+The [desktop GUI](docs/GUI.md) offers the same exports.
+
+| Command | Files written to `reports_dir` (default `reports/`) |
+| --- | --- |
+| `report all` | HTML, PDF, Markdown and counts-only summary JSON |
+| `report html`, `report pdf`, `report markdown` | One human-readable report |
+| `report summary` | `summary_*.json` with finding, severity, conflict and run counts |
+| `report json` | `session_*.json` with the full unredacted session, including commands and captured output |
+
+**Keep the SQLite history and raw archives confidential.** PhantomX stores
+`data/phantomx.sqlite3` and raw JSON in plaintext. Keep these files out of
+version control. Human-readable reports mask
+common secrets but can still include sensitive targets, paths and evidence.
+Review files before sharing them.
 
 The project includes a CLI and an optional Tk desktop GUI. Advanced adaptive-intelligence
 features remain outside the college submission scope.

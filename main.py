@@ -15,7 +15,9 @@ from core.workflow import WorkflowEngine
 from analysis.normalizer import Normalizer
 from analysis.scoring import RiskEngine
 
+from core.privacy import redact_text
 from reporting.reporter import Reporter
+from reporting.review import FORMATS, SessionReview, export_reports, single_line
 from core.settings import load_settings
 from core.scope import TargetScope, TargetScopeError
 from core.storage import SQLiteSessionStore
@@ -28,6 +30,11 @@ BANNER = r"""
 ==============================================================
  Type 'help' for commands. Use only on authorized targets.
 """
+
+
+def _print_record(value):
+    """Render saved values without passing terminal control sequences through."""
+    print(redact_text(value))
 
 
 class App:
@@ -128,18 +135,18 @@ class App:
                 f"{result['message']}"
             )
     def status(self):
-        print("\n" + "=" * 60)
-        print("PHANTOMX STATUS")
-        print("=" * 60)
+        _print_record("\n" + "=" * 60)
+        _print_record("PHANTOMX STATUS")
+        _print_record("=" * 60)
 
         if not self.last_session:
-            print("Target       : Not scanned")
-            print("Last tool    : None")
-            print("Last status  : None")
-            print("Services     : 0")
-            print("Findings     : 0")
-            print("Correlation  : 0 groups")
-            print("=" * 60)
+            _print_record("Target       : Not scanned")
+            _print_record("Last tool    : None")
+            _print_record("Last status  : None")
+            _print_record("Services     : 0")
+            _print_record("Findings     : 0")
+            _print_record("Correlation  : 0 groups")
+            _print_record("=" * 60)
             return
 
         session = self.last_session
@@ -154,66 +161,66 @@ class App:
             for result in session.results
         )
 
-        print(f"Session      : {session.session_id}")
-        print(f"Target       : {session.target}")
-        print(f"Profile      : {session.profile}")
+        _print_record(f"Session      : {session.session_id}")
+        _print_record(f"Target       : {session.target}")
+        _print_record(f"Profile      : {session.profile}")
 
         if session.results:
             last_result = session.results[-1]
 
-            print(f"Last tool    : {last_result.tool}")
-            print(f"Last status  : {last_result.status}")
+            _print_record(f"Last tool    : {last_result.tool}")
+            _print_record(f"Last status  : {last_result.status}")
 
-        print(f"Tools run    : {len(session.results)}")
-        print(f"Services     : {total_services}")
-        print(f"Findings     : {total_findings}")
+        _print_record(f"Tools run    : {len(session.results)}")
+        _print_record(f"Services     : {total_services}")
+        _print_record(f"Findings     : {total_findings}")
 
-        print("=" * 60)
+        _print_record("=" * 60)
 
     def results(self, tool_name=None):
         if not self.last_session:
-            print("\nNo results available. Run a scan first.")
+            _print_record("\nNo results loaded. Use history to find a saved session.")
             return
 
         if tool_name:
             self.detailed_results(tool_name)
             return
 
-        print("\n" + "=" * 60)
-        print("PHANTOMX RESULTS")
-        print("=" * 60)
+        _print_record("\n" + "=" * 60)
+        _print_record("PHANTOMX RESULTS")
+        _print_record("=" * 60)
 
         for result in self.last_session.results:
 
-            print(
+            _print_record(
                 f"\nTool: {result.tool}"
                 f"\nStatus: {result.status}"
                 f"\nTarget: {result.target}"
             )
 
             if result.services:
-                print("\nServices:")
+                _print_record("\nServices:")
 
                 for service in result.services:
-                    print(
+                    _print_record(
                         f"  {service.port}/{service.protocol} "
-                        f"{service.state:<8} "
-                        f"{service.service:<15} "
+                        f"{str(service.state):<8} "
+                        f"{str(service.service):<15} "
                         f"{service.version}"
                     )
 
             if result.endpoints:
-                print("\nEndpoints:")
+                _print_record("\nEndpoints:")
 
                 for endpoint in result.endpoints:
-                    print(
+                    _print_record(
                         f"  {endpoint.url}"
                         f" | Source: {endpoint.source_tool}"
                         f" | Port: {endpoint.port}"
                     )
 
             if result.observations:
-                print("\nObservations:")
+                _print_record("\nObservations:")
 
                 for observation in result.observations:
                     endpoint_url = (
@@ -222,36 +229,36 @@ class App:
                         else "N/A"
                     )
 
-                    print(
+                    _print_record(
                         f"  {observation.title}"
                         f" | Source: {observation.source_tool}"
                         f" | Endpoint: {endpoint_url}"
                     )
 
                     if observation.evidence:
-                        print(
+                        _print_record(
                             f"    Evidence: {observation.evidence}"
                         )
 
             if result.findings:
-                print("\nFindings:")
+                _print_record("\nFindings:")
 
                 for finding in result.findings:
                     scanner_severity = (
                         f" | Scanner: "
-                        f"{finding.scanner_severity.upper()}"
+                        f"{str(finding.scanner_severity).upper()}"
                         if finding.scanner_severity
                         else ""
                     )
 
-                    print(
-                        f"  [{finding.severity.upper():<8}] "
+                    _print_record(
+                        f"  [{Reporter.severity_name(finding.severity).upper():<8}] "
                         f"{finding.title}"
                         f"{scanner_severity}"
-                        f" | Score: {finding.score:.1f}"
+                        f" | Score: {Reporter.score_label(finding.score)}"
                     )
 
-        print("\n" + "=" * 60)
+        _print_record("\n" + "=" * 60)
 
     def detailed_results(self, tool_name):
         tool_name = tool_name.lower()
@@ -259,156 +266,170 @@ class App:
         matching_results = [
             result
             for result in self.last_session.results
-            if result.tool.lower() == tool_name
+            if str(result.tool).lower() == tool_name
         ]
 
         if not matching_results:
-            print(
+            _print_record(
                 f"\nNo results found for tool: {tool_name}"
             )
             return
 
-        print("\n" + "=" * 70)
-        print(
+        _print_record("\n" + "=" * 70)
+        _print_record(
             f"PHANTOMX DETAILED RESULTS — "
             f"{tool_name.upper()}"
         )
-        print("=" * 70)
+        _print_record("=" * 70)
 
         for result in matching_results:
 
-            print(f"\nTool          : {result.tool}")
-            print(f"Status        : {result.status}")
-            print(f"Target        : {result.target}")
-            print(f"Return code   : {result.return_code}")
-            print(
+            _print_record(f"\nTool          : {result.tool}")
+            _print_record(f"Status        : {result.status}")
+            _print_record(f"Target        : {result.target}")
+            _print_record(f"Return code   : {result.return_code}")
+            _print_record(
                 f"Duration      : "
-                f"{result.duration_seconds:.3f}s"
+                f"{Reporter._numeric(result.duration_seconds):.3f}s"
             )
 
-            if result.command:
-                print(
-                    "\nCommand       : "
-                    + " ".join(result.command)
-                )
-
             if result.services:
-                print("\n--- SERVICES ---")
+                _print_record("\n--- SERVICES ---")
 
                 for service in result.services:
-                    print(
+                    _print_record(
                         f"  {service.port}/{service.protocol} "
-                        f"{service.state:<8} "
-                        f"{service.service:<15} "
+                        f"{str(service.state):<8} "
+                        f"{str(service.service):<15} "
                         f"{service.version}"
                     )
 
             if result.endpoints:
-                print("\n--- ENDPOINTS ---")
+                _print_record("\n--- ENDPOINTS ---")
 
                 for endpoint in result.endpoints:
-                    print(f"  URL       : {endpoint.url}")
-                    print(
+                    _print_record(f"  URL       : {endpoint.url}")
+                    _print_record(
                         f"  Source    : "
                         f"{endpoint.source_tool}"
                     )
-                    print(f"  Host      : {endpoint.host}")
-                    print(f"  Port      : {endpoint.port}")
+                    _print_record(f"  Host      : {endpoint.host}")
+                    _print_record(f"  Port      : {endpoint.port}")
 
             if result.observations:
-                print("\n--- OBSERVATIONS ---")
+                _print_record("\n--- OBSERVATIONS ---")
 
                 for observation in result.observations:
-                    print(
+                    _print_record(
                         f"\n  Title      : "
                         f"{observation.title}"
                     )
-                    print(
+                    _print_record(
                         f"  Category   : "
                         f"{observation.category}"
                     )
-                    print(
+                    _print_record(
                         f"  Source     : "
                         f"{observation.source_tool}"
                     )
-                    print(
+                    _print_record(
                         f"  Confidence : "
                         f"{observation.confidence}"
                     )
 
                     if observation.evidence:
-                        print(
+                        _print_record(
                             f"  Evidence   : "
                             f"{observation.evidence}"
                         )
 
             if result.findings:
-                print("\n--- FINDINGS ---")
+                _print_record("\n--- FINDINGS ---")
 
                 for finding in result.findings:
 
-                    print(
+                    _print_record(
                         f"\n  Title              : "
                         f"{finding.title}"
                     )
-                    print(
+                    _print_record(
                         f"  Category           : "
                         f"{finding.category}"
                     )
-                    print(
+                    _print_record(
                         f"  PhantomX Severity  : "
-                        f"{finding.severity.upper()}"
+                        f"{Reporter.severity_name(finding.severity).upper()}"
                     )
 
                     if finding.scanner_severity:
-                        print(
+                        _print_record(
                             f"  Scanner Severity   : "
-                            f"{finding.scanner_severity.upper()}"
+                            f"{str(finding.scanner_severity).upper()}"
                         )
 
-                    print(
+                    _print_record(
                         f"  Risk Score         : "
-                        f"{finding.score:.1f}"
+                        f"{Reporter.score_label(finding.score)}"
                     )
-                    print(
+                    _print_record(
                         f"  Confidence         : "
                         f"{finding.confidence}"
                     )
-                    print(
+                    _print_record(
                         f"  Source             : "
                         f"{finding.source_tool}"
                     )
 
                     if finding.evidence:
-                        print(
+                        _print_record(
                             f"  Evidence           : "
                             f"{finding.evidence}"
                         )
 
                     if finding.recommendation:
-                        print(
+                        _print_record(
                             f"  Recommendation     : "
                             f"{finding.recommendation}"
                         )
 
-                    if finding.metadata:
-                        print(
-                            "  Metadata           :"
-                        )
-
-                        for key, value in finding.metadata.items():
-                            print(
-                                f"    {key}: {value}"
-                            )
-
-            if result.stderr:
-                print("\n--- STDERR ---")
-                print(result.stderr)
-
-            print("\n--- RAW STDOUT ---")
-            print(result.stdout)
+            if result.stdout or result.stderr or result.command:
+                print("\nCaptured output and commands are available in the raw JSON archive.")
 
         print("\n" + "=" * 70)
+
+    def review(self, args):
+        if self.last_session is None:
+            print("No session loaded. Use history and load to review saved results.")
+            return
+        profile = None
+        if args and args[0].lower() in SessionReview.PROFILES:
+            profile, args = args[0].lower(), args[1:]
+        view = SessionReview(self.reporter, self.last_session)
+        if profile == "summary":
+            if args:
+                print("The summary covers the whole session. Use 'review summary' without filters.")
+                return
+            print(view.executive_summary())
+            return
+        if args and args[0].lower() in ("all", "shared", "conflicts", *Reporter.SEVERITIES):
+            severity, args = args[0].lower(), args[1:]
+        else:
+            severity = "all"
+        print(f"\nReview for {single_line(self.last_session.target)}")
+        print(view.overview())
+        matches = list(view.matching(severity, " ".join(args), profile))
+        print(f"Showing {len(matches)} of {len(view.rows)} findings")
+        for index in matches:
+            if profile:
+                print(f"\n{index + 1:02}  {view.details(index, profile)}")
+                continue
+            level, title, sources, count, score = view.rows[index]
+            entry = view.entries[index]
+            print(f"\n{index + 1:02}  {level.upper():<8}  {score:>5}  {title}")
+            print(f"    {sources}  ({count} {'detection' if count == 1 else 'detections'})")
+            if entry["verification_conflict"]:
+                print("    Verification states disagree.")
+            print("    " + single_line(entry["finding"].recommendation or "No recommendation recorded."))
 
     def help(self):
         print("""
@@ -434,9 +455,15 @@ Assessment
   standard: recon/web; full: all categories; aggressive: bounded wider Nmap scan
 
 Reports
-  report json|markdown|html|pdf|all           Generate report from last session
+  review [severity|shared|conflicts|all] [text]  Filter grouped findings by title or source
+  review summary                             Session counts and coverage
+  review remediation [severity] [text]       Recommended actions by source
+  review evidence [severity|shared|conflicts] [text]  Scoring and per-source evidence
+  report                                     Choose an export format
+  report html|pdf|markdown|summary|all        Write review reports (summary is counts-only JSON)
+  report json                                Write a raw JSON archive including captured output
   history [limit]                            List saved assessments
-  load <session_id>                          Restore a saved assessment
+  load [session_id]                          Open a saved session or choose from recent history
   status                                     Show current PhantomX status
   results                                    Show consolidated findings
   results <tool>                             Show detailed results for a tool
@@ -472,42 +499,61 @@ Examples
             print(f"[+] Assessment saved: {session.session_id}")
         except Exception as exc:
             self.logger.exception("Failed to persist assessment session")
-            print(f"[!] Could not save assessment history: {exc}")
+            _print_record(f"[!] Could not save assessment history: {exc}")
 
     def show_history(self, limit=20):
         try:
             sessions = self.storage.list_sessions(limit)
         except Exception as exc:
-            print(f"Could not read assessment history: {exc}")
+            _print_record(f"Could not read assessment history: {exc}")
             return
         if not sessions:
             print("No saved assessments yet.")
             return
         print("\nSAVED ASSESSMENTS")
         print("-" * 92)
-        print(f"{'SESSION ID':<25} {'TARGET':<20} {'PROFILE':<16} {'STARTED AT'}")
-        for item in sessions:
+        print(f"  #  {'SESSION ID':<30} {'TARGET':<20} {'PROFILE':<16} STARTED AT")
+        for index, item in enumerate(sessions, 1):
             print(
-                f"{item['session_id']:<25} {item['target']:<20} "
-                f"{item['profile']:<16} {item['started_at']}"
+                f"{index:>3}  {single_line(item['session_id']):<30} {single_line(item['target']):<20} "
+                f"{single_line(item['profile']):<16} {single_line(item['started_at'])}"
             )
+        return sessions
+
+    def choose_session(self):
+        sessions = self.show_history()
+        if not sessions:
+            return
+        try:
+            answer = input("Session number (Enter to cancel) > ").strip()
+            if not answer:
+                return
+            index = int(answer)
+            if not 1 <= index <= len(sessions):
+                raise ValueError
+        except (EOFError, KeyboardInterrupt):
+            return
+        except ValueError:
+            print("Choose a number from the list.")
+            return
+        self.load_saved_session(sessions[index - 1]["session_id"])
 
     def load_saved_session(self, session_id):
         try:
             session = self.storage.load(session_id)
         except Exception as exc:
-            print(f"Could not load saved assessment: {exc}")
+            _print_record(f"Could not load saved assessment: {exc}")
             return
         if session is None:
-            print(f"Assessment not found: {session_id}")
+            _print_record(f"Assessment not found: {session_id}")
             return
         self.last_session = session
-        self.target = session.target
-        print(
+        _print_record(
             f"Loaded assessment {session.session_id} "
             f"({session.target}, profile={session.profile}, "
-            f"results={len(session.results)})."
+            f"results={len(session.results)}). Active target unchanged."
         )
+
     def run_tool(self, name):
         target = self._validated_target()
         if target is None:
@@ -677,30 +723,27 @@ Examples
         print(f"Tool outcomes: {summary}")
 
     def reports(self, mode):
-
         if not self.last_session:
-            print(
-                "No session available. "
-                "Run a scan first."
-            )
+            print("No session available. Use history and load to open a saved session.")
             return
-
-        writers = {
-            "json": self.reporter.write_json,
-            "markdown": self.reporter.write_markdown,
-            "html": self.reporter.write_html,
-            "pdf": self.reporter.write_pdf,
-        }
-        selected = writers.items() if mode == "all" else [(mode, writers.get(mode))]
-        for name, writer in selected:
-            if writer is None:
-                print("Usage: report json|markdown|html|pdf|all")
-                return
+        if mode is None:
+            print("  html     Interactive report     pdf      Printable report")
+            print("  markdown Text report            summary  Counts-only JSON")
+            print("  all      All four above         json     Raw archive with sensitive data")
             try:
-                print(f"Created: {writer(self.last_session)}")
-            except Exception as exc:
-                self.logger.exception("Could not write %s report: %s", name, exc)
-                print(f"[!] Could not write {name} report: {exc}")
+                mode = input("Format [html] > ").strip().lower() or "html"
+            except (EOFError, KeyboardInterrupt):
+                return
+        if mode not in FORMATS:
+            print("Usage: report " + "|".join(FORMATS))
+            return
+        if mode == "json":
+            print("Sensitive export. Raw JSON includes unredacted evidence, commands and process output.")
+        for name, path, error in export_reports(self.reporter, self.last_session, mode):
+            if error is not None:
+                _print_record(f"[!] Could not write {name} report: {error}")
+            else:
+                print(f"Created: {path}")
 
     def dispatch(self, line):
 
@@ -742,8 +785,17 @@ Examples
                     print("History limit must be an integer.")
             return True
 
-        if cmd == "load" and len(parts) == 2:
-            self.load_saved_session(parts[1])
+        if cmd == "load":
+            if len(parts) == 1:
+                self.choose_session()
+            elif len(parts) == 2:
+                self.load_saved_session(parts[1])
+            else:
+                print("Usage: load [session_id]")
+            return True
+
+        if cmd == "review":
+            self.review(parts[1:])
             return True
 
         if cmd == "results":
@@ -926,23 +978,11 @@ Examples
             self.run_profile("full")
             return True
 
-        if cmd == "history":
-            if len(parts) == 1:
-                self.show_history()
-            elif len(parts) == 2 and parts[1].isdigit():
-                self.show_history(int(parts[1]))
+        if cmd == "report":
+            if len(parts) > 2:
+                print("Usage: report " + "|".join(FORMATS))
             else:
-                print("Usage: history [limit]")
-            return True
-
-        if cmd == "load" and len(parts) == 2:
-            self.load_saved_session(parts[1])
-            return True
-        if cmd == "report" and len(parts) == 2:
-            if parts[1] not in {"json", "markdown", "html", "pdf", "all"}:
-                print("Usage: report json|markdown|html|pdf|all")
-            else:
-                self.reports(parts[1])
+                self.reports(parts[1].lower() if len(parts) == 2 else None)
             return True
 
         print(

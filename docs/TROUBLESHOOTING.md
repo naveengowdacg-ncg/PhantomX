@@ -50,8 +50,9 @@ and `profile_args` are optional and validated by preflight.
 
 ## Unexpected process status
 
-Use `results <tool>` to inspect return code, captured stdout/stderr, timeout or
-parser diagnostics. A nonzero code is not automatically a scan failure or success.
+Use `results <tool>` to inspect status, return code, duration and recorded findings.
+The raw JSON archive includes captured stdout and stderr.
+A nonzero code is not automatically a scan failure or success.
 Nikto code 1 is accepted only when its output contains the completion summary
 and stderr is empty; its reported item count may differ from normalized findings
 because summary/progress lines are not findings. Timed-out results preserve
@@ -73,12 +74,20 @@ HTTPX metadata check and never launches web follow-up. `standard`, `full`, and
 
 ## Reports and session history
 
-Use `report all` for JSON, Markdown, HTML, and PDF. If one format fails, the CLI
-reports that error and continues attempting the other formats. Human-readable
-reports redact URL credentials, query strings, and fragments; JSON preserves raw
-evidence and should be handled as sensitive. Sessions are stored in
-`data/phantomx.sqlite3`, which is local runtime state and intentionally ignored by
-Git. `history [limit]` lists saved sessions; `load <session_id>` restores one.
+- **Session missing from the list?** Check that you started in the project
+  directory containing `data/phantomx.sqlite3`. The CLI shows 20 sessions by
+  default. `history 500` and the GUI show up to 500. Use `load <session_id>` for
+  older records. Loading leaves the active target unchanged.
+- **No findings visible?** Clear filters with **Reset** or enter `review all`.
+  Check **Tool runs** for incomplete results. Filters and selections apply only
+  to the view, so exported counts can exceed the number of visible rows.
+- **JSON contains only counts?** `report all` writes summary JSON alongside
+  HTML, PDF and Markdown. Only `report json` or **Raw JSON archive** exports
+  unredacted evidence, commands and captured output. Treat both the archive
+  and SQLite history as sensitive plaintext.
+- **A format failed?** Check the error for that file. Other formats still run.
+  Check write access to `reports_dir` and close any application locking the file.
+  A failed replacement can leave a previous export in place.
 
 ## Logs
 

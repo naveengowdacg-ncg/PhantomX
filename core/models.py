@@ -127,7 +127,7 @@ class Session:
     results: List[ToolResult] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
     session_id: str = field(
-        default_factory=lambda: datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_factory=lambda: f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:12]}"
     )
     # Derived, serializable attack-surface graph; older sessions default to empty.
     asset_intelligence: Dict[str, Any] = field(default_factory=dict)

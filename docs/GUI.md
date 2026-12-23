@@ -17,7 +17,34 @@ The GUI uses the existing PhantomX application, workflow, tool registry, scope v
 3. Save the authorized scope to config/settings.json when it should persist for later runs.
 4. Choose a scan profile and the tools for this run. The tool panel shows local availability from PATH and required input files.
 5. Start the run. Progress and per-tool status update while the backend runs. Cancel stops the active workflow.
-6. Review findings and individual tool output in the Findings and Tool Runs tabs.
-7. Export JSON, Markdown, HTML, or PDF reports from the results view.
 
 Tool availability is checked on the computer running the GUI. Installing Linux scanners inside Kali does not make them available to a Windows GUI process. To run the GUI on Windows, install the selected Windows-compatible tools there or add a supported remote runtime before treating Kali tools as available.
+
+## Review saved results offline
+
+Choose **Saved sessions** to search the 500 most recent sessions by target,
+profile, date or ID. Select a row and choose **Open for review**, press Enter
+or double-click. The active target and scope stay unchanged. **Focus review**
+hides the setup panel. **Show setup** restores it.
+
+In **Findings**, choose a **Review profile**. **Summary** shows totals and run
+outcomes and selects Summary JSON as the export format. **Remediation** groups
+recommendations by source and hides informational findings unless their verification
+states conflict. **Evidence** includes every group and its individual detections.
+
+Search titles and sources, then use **Show** to select a severity, **Shared**
+for matches across multiple sources or **Conflicts** for different verification
+states. Click a column heading to sort. **Reset** clears both filters
+and restores descending score order. Select a finding to read its recommendation,
+score breakdown and evidence by source. In **Tool runs**, use the run number to check
+its status, return code and record counts.
+
+## Export the entire session
+
+Select a format and choose **Export session**. Filtering, sorting and selecting
+rows affect only the display. **All review formats** creates HTML, PDF, Markdown
+and **Summary JSON** (counts only). The completion dialog lists paths and errors.
+
+**Raw JSON archive** requires confirmation and writes plaintext commands, captured
+output and unredacted evidence. Keep it restricted. Check human-readable reports
+for sensitive details before sharing.

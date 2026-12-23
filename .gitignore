@@ -1,15 +1,17 @@
 __pycache__/
 *.pyc
 .venv/
-reports/*.json
-reports/*.md
-reports/*.html
-reports/execution.log
+# Generated reports, logs, and unfinished exports can contain sensitive data.
+/reports/
+/output/pdf/
 
 # Local assessment history (keep the directory, not the database)
 data/*.sqlite3
 data/*.sqlite
 data/*.db
+data/*-wal
+data/*-shm
+data/*-journal
 
 # SSH keys and local test artifacts
 *_kali_key*

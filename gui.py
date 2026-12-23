@@ -14,6 +14,8 @@ from core.models import Session
 from core.scope import TargetScope
 from core.settings import load_settings
 from main import App
+from reporting.reporter import Reporter
+from reporting.review import SessionReview, export_reports, single_line
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -80,6 +82,11 @@ class ObservedAdapterManager:
 class PhantomXGUI:
     """Desktop controls and live views for actual PhantomX assessment sessions."""
 
+    REPORT_FORMATS = {
+        "HTML report": "html", "Printable PDF": "pdf", "Markdown": "markdown",
+        "Summary JSON": "summary", "All review formats": "all", "Raw JSON archive": "json",
+    }
+
     COLORS = {
         "background": "#0b1220",
         "panel": "#111b2e",
@@ -98,7 +105,10 @@ class PhantomXGUI:
         self.events = queue.Queue()
         self.run_thread = None
         self.current_session = None
-        self.finding_rows = {}
+        self.review = None
+        self.exporting = False
+        self.sort_column = "score"
+        self.descending = True
         self.completed_runs = 0
         self.close_when_idle = False
         self.tool_vars = {}
@@ -134,6 +144,9 @@ class PhantomXGUI:
         style.configure("Danger.TButton", background="#48272d", foreground="#ffdada")
         style.configure("TCheckbutton", background=self.COLORS["panel"], foreground=self.COLORS["text"])
         style.configure("TCombobox", fieldbackground=self.COLORS["field"], background=self.COLORS["field"])
+        style.map("TCombobox", fieldbackground=[("readonly", self.COLORS["field"])],
+                  foreground=[("readonly", self.COLORS["text"])])
+        style.configure("TEntry", insertcolor=self.COLORS["accent"], padding=(6, 5))
         style.configure("Treeview", background=self.COLORS["field"], fieldbackground=self.COLORS["field"], foreground=self.COLORS["text"], rowheight=27)
         style.configure("Treeview.Heading", background="#1c2b43", foreground=self.COLORS["muted"], relief="flat")
         style.map("Treeview", background=[("selected", "#24544f")])
@@ -141,6 +154,14 @@ class PhantomXGUI:
         style.configure("TNotebook.Tab", background=self.COLORS["panel"], foreground=self.COLORS["muted"], padding=(14, 8))
         style.map("TNotebook.Tab", background=[("selected", self.COLORS["field"])], foreground=[("selected", self.COLORS["accent"])])
         style.configure("Horizontal.TProgressbar", background=self.COLORS["accent"], troughcolor=self.COLORS["field"])
+        for name in ("TButton", "TNotebook", "TNotebook.Tab", "TCombobox", "TEntry", "Treeview", "Horizontal.TProgressbar"):
+            style.configure(name, bordercolor="#304661", lightcolor=self.COLORS["field"],
+                            darkcolor=self.COLORS["field"], arrowcolor=self.COLORS["text"])
+        for name in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            style.configure(name, background="#304661", troughcolor=self.COLORS["field"],
+                            bordercolor=self.COLORS["panel"], arrowcolor=self.COLORS["muted"],
+                            darkcolor="#304661", lightcolor="#304661")
+        style.configure("Header.TLabel", background=self.COLORS["background"], foreground=self.COLORS["muted"])
 
     def _panel(self, parent, **grid_options):
         panel = ttk.Frame(parent, style="Panel.TFrame", padding=14)
@@ -154,18 +175,36 @@ class PhantomXGUI:
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 14))
         ttk.Label(header, text="PhantomX", style="Title.TLabel").pack(side="left")
-        ttk.Label(header, text="AUTHORIZED ASSESSMENT WORKSPACE", style="Muted.TLabel").pack(side="left", padx=(14, 0), pady=(8, 0))
-        self.header_status = ttk.Label(header, text="Ready", style="Muted.TLabel")
+        ttk.Label(header, text="ASSESSMENT WORKSPACE", style="Header.TLabel").pack(side="left", padx=(14, 0), pady=(8, 0))
+        self.history_button = ttk.Button(header, text="Saved sessions", command=self._open_history)
+        self.history_button.pack(side="right", padx=(14, 0))
+        self.focus_button = ttk.Button(header, text="Focus review", state="disabled",
+                                       command=lambda: self._focus_review(bool(self.sidebar.winfo_manager())))
+        self.focus_button.pack(side="right", padx=(14, 0))
+        self.header_status = ttk.Label(header, text="Ready", style="Header.TLabel")
         self.header_status.pack(side="right", pady=(8, 0))
 
         content = ttk.Frame(outer)
         content.pack(fill="both", expand=True)
-        content.columnconfigure(0, weight=0, minsize=350)
+        content.columnconfigure(0, weight=0, minsize=370)
         content.columnconfigure(1, weight=1)
         content.rowconfigure(0, weight=1)
 
-        left = ttk.Frame(content)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        self.sidebar = ttk.Frame(content)
+        self.sidebar.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        self.sidebar.columnconfigure(0, weight=1)
+        self.sidebar.rowconfigure(0, weight=1)
+        # Keep the footer visible even when the sidebar exceeds the window height.
+        viewport = tk.Canvas(self.sidebar, width=1, height=1, highlightthickness=0,
+                             background=self.COLORS["background"])
+        viewport.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(self.sidebar, orient="vertical", command=viewport.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        viewport.configure(yscrollcommand=scroll.set)
+        left = ttk.Frame(viewport)
+        frame_id = viewport.create_window(0, 0, window=left, anchor="nw")
+        viewport.bind("<Configure>", lambda event: viewport.itemconfigure(frame_id, width=event.width))
+        left.bind("<Configure>", lambda event: viewport.configure(scrollregion=viewport.bbox("all")))
         left.columnconfigure(0, weight=1)
         left.rowconfigure(2, weight=1)
 
@@ -179,7 +218,7 @@ class PhantomXGUI:
         self.scope_check = ttk.Checkbutton(scope, text="Require target to match authorized list", variable=self.scope_required_var)
         self.scope_check.pack(anchor="w", pady=(0, 8))
         ttk.Label(scope, text="Hosts, IPs, CIDRs, or *.domain (one per line)", style="Muted.TLabel").pack(anchor="w")
-        self.authorized_text = tk.Text(scope, height=4, wrap="none", background=self.COLORS["field"], foreground=self.COLORS["text"], insertbackground=self.COLORS["accent"], relief="flat", padx=8, pady=7, font=("Consolas", 9))
+        self.authorized_text = tk.Text(scope, width=30, height=4, wrap="none", background=self.COLORS["field"], foreground=self.COLORS["text"], insertbackground=self.COLORS["accent"], relief="flat", padx=8, pady=7, font=("Consolas", 9))
         self.authorized_text.pack(fill="x", pady=(4, 8))
         self.authorized_text.insert("1.0", "\n".join(self.backend.settings.get("authorized_targets", [])))
         scope_actions = ttk.Frame(scope, style="Panel.TFrame")
@@ -210,7 +249,7 @@ class PhantomXGUI:
         self.tools_frame = ttk.Frame(tools_panel, style="Panel.TFrame")
         self.tools_frame.grid(row=1, column=0, sticky="nsew")
         self._build_tool_rows()
-        run_panel = self._panel(left, row=3, column=0, sticky="ew")
+        run_panel = self._panel(self.sidebar, row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.progress = ttk.Progressbar(run_panel, mode="indeterminate")
         self.progress.pack(fill="x", pady=(0, 8))
         self.start_button = ttk.Button(run_panel, text="Start assessment", style="Accent.TButton", command=self._start_assessment)
@@ -229,22 +268,77 @@ class PhantomXGUI:
 
         findings_page = ttk.Frame(self.notebook, padding=12)
         findings_page.columnconfigure(0, weight=1)
-        findings_page.rowconfigure(0, weight=3)
-        findings_page.rowconfigure(1, weight=2)
+        findings_page.rowconfigure(2, weight=2)
+        findings_page.rowconfigure(3, weight=3)
         self.notebook.add(findings_page, text="Findings")
+
+        overview = self._panel(findings_page, row=0, column=0, sticky="ew")
+        profiles = ttk.Frame(overview, style="Panel.TFrame")
+        profiles.pack(fill="x", pady=(0, 6))
+        ttk.Label(profiles, text="Review profile", style="Section.TLabel").pack(side="left")
+        self.review_profile = tk.StringVar(value="Evidence")
+        self.review_combo = ttk.Combobox(
+            profiles, textvariable=self.review_profile, state="readonly", width=15,
+            values=tuple(name.title() for name in SessionReview.PROFILES),
+        )
+        self.review_combo.pack(side="left", padx=(10, 0))
+        self.session_label = ttk.Label(overview, text="Open a saved session to review findings.",
+                                      style="Section.TLabel", anchor="w", width=1)
+        self.session_label.pack(fill="x")
+        self.overview_label = ttk.Label(overview, text="Filter by severity or search by finding and source.",
+                                       style="Muted.TLabel", anchor="w", width=1)
+        self.overview_label.pack(fill="x", pady=(4, 0))
+        overview.bind("<Configure>", self._wrap_overview)
+
+        filters = ttk.Frame(findings_page, style="Panel.TFrame", padding=(12, 6, 12, 10))
+        self.filters = filters
+        filters.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        self.search_var = tk.StringVar()
+        self.filter_var = tk.StringVar(value="All")
+        ttk.Label(filters, text="Search").pack(side="left")
+        self.search_box = ttk.Entry(filters, textvariable=self.search_var, width=12)
+        self.search_box.pack(side="left", fill="x", expand=True, padx=(7, 10))
+        ttk.Label(filters, text="Show").pack(side="left")
+        choices = ("All", *(level.title() for level in Reporter.SEVERITIES), "Shared", "Conflicts")
+        ttk.Combobox(filters, values=choices, textvariable=self.filter_var,
+                     width=13, state="readonly").pack(side="left", padx=7)
+        ttk.Button(filters, text="Reset", command=self._reset_filters).pack(side="left")
+        self.match_label = ttk.Label(filters, text="", style="Muted.TLabel", width=14, anchor="e")
+        self.match_label.pack(side="right")
         self.findings_tree = self._tree(
             findings_page,
-            ("severity", "title", "source", "target", "score"),
-            ("Severity", "Finding", "Source", "Target", "Score"),
-            (90, 330, 115, 180, 70),
-            0,
+            ("severity", "title", "source", "count", "score"),
+            ("Severity", "Finding", "Source", "Detections", "Score"),
+            (95, 220, 155, 100, 80),
+            2,
         )
+        self.findings_tree.configure(height=5)
+        self.findings_tree.column("source", stretch=True)
+        for name in ("count", "score"):
+            self.findings_tree.column(name, anchor="center")
+        for level, color in {
+            "critical": "#ff8e98", "high": "#ffac80", "medium": "#efce7b",
+            "low": self.COLORS["accent"], "info": "#98c8ff", "unknown": self.COLORS["muted"],
+        }.items():
+            self.findings_tree.tag_configure(level, foreground=color)
+        for name in self.findings_tree["columns"]:
+            self.findings_tree.heading(name, command=lambda key=name: self._sort_findings(key))
         self.findings_tree.bind("<<TreeviewSelect>>", self._show_finding)
+        self.search_var.trace_add("write", self._filter_findings)
+        self.filter_var.trace_add("write", self._filter_findings)
+        self.review_profile.trace_add("write", self._review_changed)
+        self.search_box.bind("<Escape>", lambda event: self._reset_filters())
         detail = ttk.Frame(findings_page, style="Panel.TFrame", padding=10)
-        detail.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        detail.grid(row=3, column=0, sticky="nsew", pady=(10, 0))
         detail.rowconfigure(0, weight=1)
         detail.columnconfigure(0, weight=1)
-        self.details_text = tk.Text(detail, wrap="word", state="disabled", background=self.COLORS["field"], foreground=self.COLORS["text"], relief="flat", padx=10, pady=9)
+        self.details_text = tk.Text(
+            detail, height=6, width=1, wrap="word", state="disabled", font=("Segoe UI", 10),
+            background=self.COLORS["field"], foreground=self.COLORS["text"],
+            relief="flat", padx=12, pady=10, spacing3=3,
+        )
+        self.details_text.tag_configure("heading", foreground=self.COLORS["accent"],
+                                        font=("Segoe UI Semibold", 12), spacing3=7)
         self.details_text.grid(row=0, column=0, sticky="nsew")
         detail_scroll = ttk.Scrollbar(detail, orient="vertical", command=self.details_text.yview)
         detail_scroll.grid(row=0, column=1, sticky="ns")
@@ -256,12 +350,15 @@ class PhantomXGUI:
         self.notebook.add(runs_page, text="Tool runs")
         self.runs_tree = self._tree(
             runs_page,
-            ("tool", "target", "status", "seconds", "findings"),
-            ("Tool", "Target", "Status", "Seconds", "Findings"),
-            (140, 280, 120, 90, 90),
+            ("run", "tool", "target", "status", "seconds", "findings"),
+            ("Run", "Tool", "Target", "Status", "Seconds", "Findings"),
+            (60, 140, 220, 120, 90, 90),
             0,
         )
         self.runs_tree.bind("<<TreeviewSelect>>", self._show_run)
+        self.run_details = ttk.Label(runs_page, padding=12, anchor="w", justify="left",
+                                     text="Select a run to review its outcome.", wraplength=580)
+        self.run_details.grid(row=1, column=0, sticky="ew", pady=(10, 0))
 
         activity_page = ttk.Frame(self.notebook, padding=12)
         activity_page.columnconfigure(0, weight=1)
@@ -276,18 +373,19 @@ class PhantomXGUI:
         )
 
         footer = ttk.Frame(outer)
-        footer.pack(fill="x", pady=(12, 0))
-        self.report_var = tk.StringVar(value="html")
-        self.report_combo = ttk.Combobox(footer, textvariable=self.report_var, state="readonly", values=("json", "markdown", "html", "pdf", "all"), width=12)
+        footer.pack(side="bottom", before=content, fill="x", pady=(12, 0))
+        self.report_var = tk.StringVar(value="HTML report")
+        self.report_combo = ttk.Combobox(footer, textvariable=self.report_var, state="readonly",
+                                        values=tuple(self.REPORT_FORMATS), width=19)
         self.report_combo.pack(side="left")
-        self.export_button = ttk.Button(footer, text="Export report", command=self._export_report, state="disabled")
+        self.export_button = ttk.Button(footer, text="Export session", command=self._export_report, state="disabled")
         self.export_button.pack(side="left", padx=(8, 0))
-        self.summary_label = ttk.Label(footer, text="No assessment results loaded.", style="Muted.TLabel")
+        self.summary_label = ttk.Label(footer, text="No assessment results loaded.", style="Header.TLabel")
         self.summary_label.pack(side="right")
         self.controls = [
             self.target_entry, self.scope_check, self.authorized_text,
             self.validate_button, self.save_scope_button, self.profile_combo,
-            self.refresh_button, *self.tool_checks,
+            self.history_button, self.refresh_button, *self.tool_checks,
         ]
 
     def _tree(self, parent, columns, headings, widths, row):
@@ -304,7 +402,15 @@ class PhantomXGUI:
         vertical.grid(row=0, column=1, sticky="ns")
         horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
         horizontal.grid(row=1, column=0, sticky="ew")
-        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        def update_bar(bar, start, end):
+            if float(start) <= 0 and float(end) >= 1:
+                bar.grid_remove()
+            else:
+                bar.grid()
+                bar.set(start, end)
+
+        tree.configure(yscrollcommand=lambda a, b: update_bar(vertical, a, b),
+                       xscrollcommand=lambda a, b: update_bar(horizontal, a, b))
         return tree
 
     def _availability(self):
@@ -445,6 +551,7 @@ class PhantomXGUI:
         self.profile_combo.configure(state="readonly" if enabled else "disabled")
         self.refresh_button.configure(state=state)
         self.start_button.configure(state=state)
+        self.focus_button.configure(state="normal" if enabled and self.current_session else "disabled")
         self.export_button.configure(
             state="normal" if enabled and self.current_session else "disabled"
         )
@@ -525,7 +632,9 @@ class PhantomXGUI:
         try:
             while True:
                 event = self.events.get_nowait()
-                if event[0] == "started":
+                if event[0] == "exported":
+                    self._export_finished(event[1])
+                elif event[0] == "started":
                     _kind, run_id, name, target = event
                     self.activity_tree.insert(
                         "",
@@ -573,6 +682,7 @@ class PhantomXGUI:
                 self.root.after(100, self._drain_events)
         except tk.TclError:
             pass
+
     def _assessment_finished(self, session, error, save_error):
         self.run_thread = None
         self.progress.stop()
@@ -586,25 +696,9 @@ class PhantomXGUI:
             self._set_status("{}: {}".format(type(error).__name__, error), "danger")
             return
 
-        self.current_session = session
         self.header_status.configure(text="Assessment complete")
         self._populate_session(session)
-        finding_count = sum(len(result.findings) for result in session.results)
-        statuses = {}
-        for result in session.results:
-            statuses[result.status] = statuses.get(result.status, 0) + 1
-        status_text = ", ".join(
-            "{} {}".format(count, name)
-            for name, count in sorted(statuses.items())
-        ) or "no tool runs"
-        self.summary_label.configure(
-            text="{} findings · {} tools · {}".format(
-                finding_count,
-                len(session.results),
-                status_text,
-            )
-        )
-        self.export_button.configure(state="normal")
+        finding_count = self.review.summary["raw_finding_count"]
         if save_error:
             self._set_status(
                 "Assessment finished; history save failed: {}".format(save_error),
@@ -619,147 +713,258 @@ class PhantomXGUI:
                 "success",
             )
 
+    def _wrap_overview(self, event):
+        width = max(200, event.width - 36)
+        self.session_label.configure(wraplength=width)
+        self.overview_label.configure(wraplength=width)
+
+    def _focus_review(self, focused):
+        self.sidebar.master.columnconfigure(0, minsize=0 if focused else 370)
+        if focused:
+            self.sidebar.grid_remove()
+        else:
+            self.sidebar.grid()
+        self.focus_button.configure(text="Show setup" if focused else "Focus review")
+
+    def _open_history(self):
+        if self.run_thread or self.exporting:
+            return
+        try:
+            sessions = self.backend.storage.list_sessions(500)
+        except Exception as error:
+            self._set_status(f"Could not open history. {single_line(error)}", "danger")
+            return
+        if not sessions:
+            self._set_status("There are no saved sessions yet.", "muted")
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Saved sessions")
+        window.transient(self.root)
+        window.geometry("900x470")
+        window.minsize(620, 320)
+        panel = self._panel(window, row=0, column=0, sticky="nsew")
+        window.rowconfigure(0, weight=1)
+        window.columnconfigure(0, weight=1)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(2, weight=1)
+        ttk.Label(panel, text="Find a session by target, profile, date or ID",
+                  style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        query = tk.StringVar()
+        search = ttk.Entry(panel, textvariable=query)
+        search.grid(row=1, column=0, sticky="ew", pady=(8, 12))
+        table = self._tree(panel, ("date", "target", "profile", "session"),
+                           ("Started", "Target", "Profile", "Session ID"), (185, 170, 120, 275), 2)
+        actions = ttk.Frame(panel, style="Panel.TFrame")
+        actions.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        count = ttk.Label(actions, style="Muted.TLabel")
+        count.pack(side="left")
+        rows = [
+            tuple(single_line(item[key]) for key in ("started_at", "target", "profile", "session_id"))
+            for item in sessions
+        ]
+
+        def refresh(*_):
+            table.delete(*table.get_children())
+            needle = query.get().strip().casefold()
+            for index, row in enumerate(rows):
+                if needle in " ".join(row).casefold():
+                    table.insert("", "end", iid=str(index), values=row)
+            visible = table.get_children()
+            count.configure(text=f"{len(visible)} of {len(rows)} recent sessions")
+            if visible:
+                table.selection_set(visible[0])
+                table.focus(visible[0])
+            open_button.configure(state="normal" if visible else "disabled")
+
+        def load(*_):
+            selected = table.selection()
+            if not selected:
+                return
+            try:
+                session = self.backend.storage.load(sessions[int(selected[0])]["session_id"])
+                if session is None:
+                    raise ValueError("The selected session is no longer available.")
+                self._populate_session(session)
+            except Exception as error:
+                messagebox.showerror("Could not open session", single_line(error), parent=window)
+                return
+            self.activity_tree.delete(*self.activity_tree.get_children())
+            self._focus_review(True)
+            self.header_status.configure(text="Saved session")
+            self._set_status("Reviewing saved results. Target and scope are unchanged.", "success")
+            window.destroy()
+
+        open_button = ttk.Button(actions, text="Open for review", style="Accent.TButton", command=load)
+        open_button.pack(side="right")
+        ttk.Button(actions, text="Cancel", command=window.destroy).pack(side="right", padx=10)
+        query.trace_add("write", refresh)
+        table.bind("<Double-1>", load)
+        window.bind("<Return>", load)
+        window.bind("<Escape>", lambda event: window.destroy())
+        refresh()
+        window.grab_set()
+        search.focus_set()
+
     def _populate_session(self, session):
-        for tree in (self.findings_tree, self.runs_tree):
-            for item in tree.get_children():
-                tree.delete(item)
-        self.finding_rows.clear()
-        row_index = 0
-        for result in session.results:
-            for finding in result.findings:
-                row_index += 1
-                row_id = str(row_index)
-                self.finding_rows[row_id] = finding
-                self.findings_tree.insert(
-                    "",
-                    "end",
-                    iid=row_id,
-                    values=(
-                        finding.severity,
-                        finding.title,
-                        finding.source_tool or result.tool,
-                        finding.target or result.target,
-                        "{:.1f}".format(finding.score),
-                    ),
-                )
-            self.runs_tree.insert(
-                "",
-                "end",
-                values=(
-                    result.tool,
-                    result.target,
-                    result.status,
-                    "{:.2f}".format(result.duration_seconds),
-                    len(result.findings),
-                ),
-            )
-        self._set_details("Select a finding to inspect its evidence and recommendation.")
+        review = SessionReview(self.backend.reporter, session)
+        self.current_session = session
+        self.review = review
+        self.runs_tree.delete(*self.runs_tree.get_children())
+        for number, result in enumerate(session.results, 1):
+            self.runs_tree.insert("", "end", values=(
+                number, single_line(result.tool), single_line(result.target), single_line(result.status),
+                f"{Reporter._numeric(result.duration_seconds):.2f}", len(result.findings),
+            ))
+        self.run_details.configure(text="Select a run to review its outcome.")
+        self.findings_tree.selection_remove(*self.findings_tree.selection())
+        self._review_changed()
+        self.focus_button.configure(state="normal")
+        self.export_button.configure(state="normal")
         self.notebook.select(0)
 
+    def _review_changed(self, *_):
+        if self.review is None:
+            return
+        session = self.current_session
+        profile = self.review_profile.get()
+        tree_panel = self.findings_tree.master
+        page = tree_panel.master
+        if profile == "Summary":
+            self.filters.grid_remove()
+            tree_panel.grid_remove()
+            page.rowconfigure(2, weight=0)
+            self.session_label.configure(text="Whole session")
+            self.overview_label.configure(text="The summary shows counts and coverage without individual records.")
+            self.summary_label.configure(text="Summary JSON exports counts only.")
+            self.report_var.set("Summary JSON")
+            self._set_details(self.review.executive_summary())
+            return
+        page.rowconfigure(2, weight=2)
+        tree_panel.grid()
+        self.filters.grid()
+        self.session_label.configure(
+            text=f"{single_line(session.target)}   ·   {single_line(session.profile)}   ·   {single_line(session.started_at)}"
+        )
+        self.overview_label.configure(text=self.review.overview())
+        self.summary_label.configure(text=f"Session   {single_line(session.session_id)}")
+        self._reset_filters()
+
+    def _reset_filters(self):
+        self.sort_column = "score"
+        self.descending = True
+        self.search_var.set("")
+        self.filter_var.set("All")
+
+    def _sort_findings(self, column):
+        self.descending = not self.descending if self.sort_column == column else column in ("count", "score")
+        self.sort_column = column
+        self._filter_findings()
+
+    def _filter_findings(self, *_):
+        if self.review is None or self.review_profile.get() == "Summary":
+            return
+        tree = self.findings_tree
+        selected = tree.selection()
+        tree.delete(*tree.get_children())
+        columns = tree["columns"]
+        position = columns.index(self.sort_column)
+        labels = ("Severity", "Finding", "Source", "Detections", "Score")
+        for name, label in zip(columns, labels):
+            arrow = (" ↓" if self.descending else " ↑") if name == self.sort_column else ""
+            tree.heading(name, text=label + arrow)
+
+        def sort_key(index):
+            value = self.review.rows[index][position]
+            if self.sort_column == "score":
+                return Reporter._numeric(self.review.entries[index]["finding"].score, -1)
+            if self.sort_column == "severity":
+                return Reporter.SEVERITIES.index(value)
+            return value.casefold() if isinstance(value, str) else value
+
+        matches = self.review.matching(
+            self.filter_var.get().lower(), self.search_var.get(), self.review_profile.get().lower()
+        )
+        visible = sorted(matches, key=sort_key, reverse=self.descending)
+        for index in visible:
+            row = self.review.rows[index]
+            tree.insert("", "end", iid=str(index), values=row, tags=(row[0],))
+        self.match_label.configure(text=f"{len(visible)} of {len(self.review.rows)}")
+        if visible:
+            current = selected[0] if selected and tree.exists(selected[0]) else str(visible[0])
+            tree.selection_set(current)
+            tree.see(current)
+            self._show_finding()
+        else:
+            if not self.review.rows:
+                self._set_details("No findings recorded. Check Tool runs for incomplete results.")
+            elif self.review_profile.get() == "Remediation":
+                self._set_details("No matching actions. Switch to Evidence to include informational records.")
+            else:
+                self._set_details("No matching findings. Try resetting the filters.")
+
     def _show_finding(self, _event=None):
-        selection = self.findings_tree.selection()
-        if not selection:
-            return
-        finding = self.finding_rows.get(selection[0])
-        if finding is None:
-            return
-        details = [
-            finding.title,
-            "Severity: {} (scanner: {})".format(
-                finding.severity,
-                finding.scanner_severity or "not provided",
-            ),
-            "Category: {}".format(finding.category),
-            "Target: {}".format(finding.target or "not provided"),
-            "Source: {}".format(finding.source_tool or "not provided"),
-            "Score: {:.1f} · confidence: {:.2f}".format(
-                finding.score,
-                finding.confidence,
-            ),
-            "",
-            "Evidence",
-            finding.evidence or "No evidence captured.",
-            "",
-            "Recommendation",
-            finding.recommendation or "No recommendation provided.",
-            "",
-            "Score breakdown",
-            json.dumps(finding.score_breakdown, indent=2, ensure_ascii=False),
-            "",
-            "Metadata",
-            json.dumps(finding.metadata, indent=2, ensure_ascii=False),
-        ]
-        self._set_details("\n".join(details))
+        selected = self.findings_tree.selection()
+        if selected and self.review is not None:
+            self._set_details(self.review.details(int(selected[0]), self.review_profile.get().lower()))
 
     def _show_run(self, _event=None):
         selection = self.runs_tree.selection()
         if not selection or self.current_session is None:
             return
-        index = self.runs_tree.index(selection[0])
-        if index >= len(self.current_session.results):
-            return
-        result = self.current_session.results[index]
-        details = (
-            "Tool: {}\nTarget: {}\nStatus: {}\nDuration: {:.2f}s\n\n"
-            "Diagnostic:\n{}\n\nServices: {}\nEndpoints: {}\nObservations: {}\nFindings: {}\n\n"
-            "Captured stdout:\n{}\n\nCaptured stderr:\n{}"
-        ).format(
-            result.tool,
-            result.target,
-            result.status,
-            result.duration_seconds,
-            result.stderr or "None",
-            len(result.services),
-            len(result.endpoints),
-            len(result.observations),
-            len(result.findings),
-            result.stdout or "None",
-            result.stderr or "None",
-        )
-        self.notebook.select(0)
-        self._set_details(details)
+        result = self.current_session.results[self.runs_tree.index(selection[0])]
+        self.run_details.configure(text=(
+            f"{single_line(result.tool)}   ·   {single_line(result.status)}   ·   "
+            f"Return code {single_line(result.return_code)}\n"
+            f"{len(result.services)} services   ·   {len(result.endpoints)} endpoints   ·   "
+            f"{len(result.observations)} observations   ·   {len(result.findings)} detections\n"
+            "Captured output and diagnostics are available in the raw JSON archive."
+        ))
 
     def _set_details(self, text):
         self.details_text.configure(state="normal")
         self.details_text.delete("1.0", "end")
         self.details_text.insert("1.0", text)
+        self.details_text.tag_add("heading", "1.0", "1.end")
+        self.details_text.yview_moveto(0)
         self.details_text.configure(state="disabled")
 
     def _export_report(self):
-        if self.current_session is None:
-            self._set_status("Run an assessment before exporting a report.", "warning")
+        if self.current_session is None or self.exporting or self.run_thread:
             return
-        writers = {
-            "json": self.backend.reporter.write_json,
-            "markdown": self.backend.reporter.write_markdown,
-            "html": self.backend.reporter.write_html,
-            "pdf": self.backend.reporter.write_pdf,
-        }
-        selected = self.report_var.get()
-        chosen = list(writers.items()) if selected == "all" else [(selected, writers.get(selected))]
-        created = []
-        errors = []
-        for name, writer in chosen:
-            if writer is None:
-                errors.append("Unknown format: {}".format(name))
-                continue
-            try:
-                created.append(str(writer(self.current_session)))
-            except Exception as exc:
-                errors.append("{}: {}".format(name, exc))
-        if errors:
-            self._set_status(
-                "Exported {} report(s); {}".format(len(created), "; ".join(errors)),
-                "warning" if created else "danger",
-            )
-        else:
-            self._set_status(
-                "Created report{}: {}".format(
-                    "" if len(created) == 1 else "s",
-                    ", ".join(created),
-                ),
-                "success",
-            )
+        mode = self.REPORT_FORMATS[self.report_var.get()]
+        if mode == "json" and not messagebox.askyesno(
+            "Export raw session?",
+            "This file includes unredacted evidence, command lines and captured output. "
+            "Use Summary JSON for counts only.\n\nCreate the raw archive?",
+            default="no", parent=self.root,
+        ):
+            return
+        self.exporting = True
+        self._set_controls_enabled(False)
+        self.report_combo.configure(state="disabled")
+        self.progress.start(12)
+        self._set_status("Exporting the entire session, including filtered findings.")
+
+        def export():
+            outcomes = list(export_reports(self.backend.reporter, self.current_session, mode))
+            self.events.put(("exported", outcomes))
+
+        threading.Thread(target=export, name="phantomx-export", daemon=True).start()
+
+    def _export_finished(self, outcomes):
+        self.exporting = False
+        self.progress.stop()
+        self._set_controls_enabled(True)
+        self.report_combo.configure(state="readonly")
+        if self.close_when_idle:
+            self.root.destroy()
+            return
+        paths = [str(path.resolve()) for _, path, error in outcomes if error is None]
+        errors = [f"{name} — {single_line(error)}" for name, _, error in outcomes if error is not None]
+        message = f"Exported {len(paths)} file(s)."
+        self._set_status(message, "warning" if errors else "success")
+        show = messagebox.showwarning if errors else messagebox.showinfo
+        show("Session export", "\n\n".join([message, *paths, *errors]), parent=self.root)
 
     def _set_status(self, message, level="muted"):
         color = {
@@ -771,6 +976,10 @@ class PhantomXGUI:
         self.status_label.configure(text=message, foreground=color)
 
     def _on_close(self):
+        if self.exporting:
+            self.close_when_idle = True
+            self._set_status("Finishing the report export before closing.")
+            return
         if self.run_thread and self.run_thread.is_alive():
             close = messagebox.askyesno(
                 "Assessment in progress",

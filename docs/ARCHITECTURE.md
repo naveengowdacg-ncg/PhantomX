@@ -59,9 +59,19 @@ respected.
 - `analysis.correlation`: conservative grouping; a fixed 0.70 record-match
   indicator for groups with multiple records and 0.00 for singletons. It is not a
   probability or proof of independent verification.
-- `core.storage`: complete session payloads in a local SQLite database.
-- `reporting.reporter`: raw JSON export and sanitized human-readable Markdown,
-  HTML, and dependency-free PDF output.
+- `core.storage` saves full sessions in SQLite and restores nested records.
+- `reporting.review.SessionReview` builds a read-only view for the CLI and GUI.
+  It groups detections once per view and filters by severity, verification
+  conflicts, title or source. Loading a saved session leaves the active target
+  and scope unchanged.
+- `reporting.review.export_reports` passes the full session to each writer.
+  The `all` option writes counts-only JSON, Markdown, HTML and PDF independently.
+  Only the explicit `json` option requests a raw archive.
+- `reporting.reporter` computes shared counts, delegates HTML and PDF rendering
+  to `reporting.html_report` and `reporting.pdf_report`, and publishes each
+  completed file by renaming a temporary file in the destination directory.
+  Filenames use a stable hash suffix to distinguish similar session IDs.
+  JSON writers reject non-finite numbers.
 
 ## Asset intelligence projection
 
@@ -81,11 +91,11 @@ unchanged. Findings with only an assessment-target fallback are marked as
 assessment context rather than asserted affected assets.
 
 The graph is stored inside the existing session JSON payload, so the SQLite
-schema does not change. Older payloads load with an empty graph; exports rebuild
-the projection from their saved results. All report formats use the same graph
-summary. JSON has the complete graph; human-readable formats list up to 50 assets
-and 75 relationships. Endpoint identity excludes credentials, query strings, and
-fragments while preserving the path. DNS parsing currently recognizes structured
+schema does not change. Older payloads load with an empty graph. Detailed reports
+rebuild it from saved results. Raw JSON includes the full graph. Human-readable
+reports list up to 50 assets and 75 relationships. Summary JSON omits the graph.
+Endpoint identity excludes credentials, query strings, and fragments while
+preserving the path. DNS parsing currently recognizes structured
 A, AAAA, and CNAME records and the equivalent bracketed text rows. The graph does
 not establish verification, pin DNS, validate redirects, or compare sessions.
 
@@ -130,10 +140,12 @@ to 1–3,600 seconds. Timeout and cancellation keep partial output and diagnosti
 cancellation attempts to terminate the process tree. `output_limited` means captured
 output is incomplete and must not be interpreted as complete scanner coverage.
 
-JSON deliberately retains raw session evidence and may therefore contain
-credential-bearing URLs or query data. Human-readable formats remove URL
-credentials, queries, and fragments. PDF uses built-in fonts and replaces text
-outside their portable ASCII subset with readable placeholders. Adapters are
+SQLite history and raw JSON archives retain unredacted session data in plaintext.
+`core.privacy` masks URL credentials, queries, fragments and common secret fields
+for display, human-readable reports and logs. Free-form evidence can still
+contain sensitive information. Summary JSON contains a schema version and
+aggregate counts only. HTML and Markdown escape untrusted text. The PDF
+renderer uses built-in fonts and substitutes unsupported characters. Adapters are
 built in statically; trusted application setup can register an in-process adapter
 through `AdapterManager.register`. Plugins are not auto-imported from disk or
 discovered from the environment.
