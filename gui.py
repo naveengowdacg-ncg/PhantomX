@@ -10,10 +10,12 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from comparison_panel import ComparisonPanel
 from core.models import Session
 from core.scope import TargetScope
 from core.settings import load_settings
 from main import App
+from reporting.health import session_health
 from reporting.reporter import Reporter
 from reporting.review import SessionReview, export_reports, single_line
 
@@ -106,6 +108,7 @@ class PhantomXGUI:
         self.run_thread = None
         self.current_session = None
         self.review = None
+        self.health_rows = []
         self.exporting = False
         self.sort_column = "score"
         self.descending = True
@@ -346,19 +349,29 @@ class PhantomXGUI:
 
         runs_page = ttk.Frame(self.notebook, padding=12)
         runs_page.columnconfigure(0, weight=1)
-        runs_page.rowconfigure(0, weight=1)
+        runs_page.rowconfigure(1, weight=1)
         self.notebook.add(runs_page, text="Tool runs")
+        health = self._panel(runs_page, row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(health, text="Run health", style="Section.TLabel").pack(side="left")
+        self.run_filter = tk.StringVar(value="All")
+        self.health_filter = ttk.Combobox(health, textvariable=self.run_filter, width=18,
+                                          state="readonly", values=("All", "Incomplete"))
+        self.health_filter.pack(side="left", padx=12)
+        self.health_count = ttk.Label(health, text="", style="Muted.TLabel")
+        self.health_count.pack(side="right")
         self.runs_tree = self._tree(
             runs_page,
             ("run", "tool", "target", "status", "seconds", "findings"),
-            ("Run", "Tool", "Target", "Status", "Seconds", "Findings"),
+            ("Run", "Tool", "Target", "Status", "Duration", "Findings"),
             (60, 140, 220, 120, 90, 90),
-            0,
+            1,
         )
+        self.runs_tree.tag_configure("incomplete", foreground=self.COLORS["warning"])
         self.runs_tree.bind("<<TreeviewSelect>>", self._show_run)
+        self.run_filter.trace_add("write", self._filter_runs)
         self.run_details = ttk.Label(runs_page, padding=12, anchor="w", justify="left",
                                      text="Select a run to review its outcome.", wraplength=580)
-        self.run_details.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        self.run_details.grid(row=2, column=0, sticky="ew", pady=(10, 0))
 
         activity_page = ttk.Frame(self.notebook, padding=12)
         activity_page.columnconfigure(0, weight=1)
@@ -371,6 +384,9 @@ class PhantomXGUI:
             (150, 300, 150, 90),
             0,
         )
+        self.comparison = ComparisonPanel(self.notebook, self.backend, self._tree)
+        self.notebook.add(self.comparison, text="Compare")
+        self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed)
 
         footer = ttk.Frame(outer)
         footer.pack(side="bottom", before=content, fill="x", pady=(12, 0))
@@ -809,18 +825,37 @@ class PhantomXGUI:
         review = SessionReview(self.backend.reporter, session)
         self.current_session = session
         self.review = review
-        self.runs_tree.delete(*self.runs_tree.get_children())
-        for number, result in enumerate(session.results, 1):
-            self.runs_tree.insert("", "end", values=(
-                number, single_line(result.tool), single_line(result.target), single_line(result.status),
-                f"{Reporter._numeric(result.duration_seconds):.2f}", len(result.findings),
-            ))
-        self.run_details.configure(text="Select a run to review its outcome.")
+        self.comparison.reset(session)
+        self.health_rows = session_health(session)
+        self.health_filter.configure(values=("All", "Incomplete", *review.summary["run_counts"]))
+        self.run_filter.set("All")
         self.findings_tree.selection_remove(*self.findings_tree.selection())
         self._review_changed()
         self.focus_button.configure(state="normal")
         self.export_button.configure(state="normal")
         self.notebook.select(0)
+
+    def _tab_changed(self, _event=None):
+        if self.notebook.select() == str(self.comparison):
+            self.comparison.refresh()
+
+    def _filter_runs(self, *_):
+        self.runs_tree.delete(*self.runs_tree.get_children())
+        for health in self.health_rows:
+            if not health.matches(self.run_filter.get().lower()):
+                continue
+            run = self.current_session.results[health.number - 1]
+            self.runs_tree.insert("", "end", iid=str(health.number), values=(
+                health.number, health.source, single_line(run.target), health.status,
+                health.duration, health.findings,
+            ), tags=() if health.status == "success" else ("incomplete",))
+        visible = self.runs_tree.get_children()
+        self.health_count.configure(text=f"{len(visible)} of {len(self.health_rows)} runs")
+        if visible:
+            self.runs_tree.selection_set(visible[0])
+            self._show_run()
+        else:
+            self.run_details.configure(text="No matching runs." if self.health_rows else "No run records.")
 
     def _review_changed(self, *_):
         if self.review is None:
@@ -911,12 +946,16 @@ class PhantomXGUI:
         selection = self.runs_tree.selection()
         if not selection or self.current_session is None:
             return
-        result = self.current_session.results[self.runs_tree.index(selection[0])]
+        index = int(selection[0]) - 1
+        result = self.current_session.results[index]
+        health = self.health_rows[index]
         self.run_details.configure(text=(
-            f"{single_line(result.tool)}   ·   {single_line(result.status)}   ·   "
-            f"Return code {single_line(result.return_code)}\n"
+            f"Run {health.number}   ·   {health.source}   ·   {health.status}   ·   "
+            f"Return code {single_line(result.return_code) if result.return_code is not None else 'unavailable'}\n"
+            f"{health.explanation}\n"
             f"{len(result.services)} services   ·   {len(result.endpoints)} endpoints   ·   "
-            f"{len(result.observations)} observations   ·   {len(result.findings)} detections\n"
+            f"{len(result.observations)} observations   ·   {health.findings} "
+            f"{'detection' if health.findings == 1 else 'detections'}\n"
             "Captured output and diagnostics are available in the raw JSON archive."
         ))
 

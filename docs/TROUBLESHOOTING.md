@@ -74,6 +74,15 @@ HTTPX metadata check and never launches web follow-up. `standard`, `full`, and
 
 ## Reports and session history
 
+- **Skipped or timed out?** Use `health incomplete` to distinguish the two.
+  A skipped run provides no conclusion. Domain-only checks can record an
+  expected skip on IP addresses or localhost. A timeout means the run hit
+  its time limit. Its recorded output may be partial and the status alone
+  does not establish the cause.
+- **Earlier session missing from Compare?** The baseline must be strictly
+  earlier, have a timestamp with a time zone and refer to the same target.
+  The picker checks the latest 500 records. Use `compare <earlier_session_id>`
+  to select a specific older baseline.
 - **Session missing from the list?** Check that you started in the project
   directory containing `data/phantomx.sqlite3`. The CLI shows 20 sessions by
   default. `history 500` and the GUI show up to 500. Use `load <session_id>` for

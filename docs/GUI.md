@@ -39,6 +39,19 @@ and restores descending score order. Select a finding to read its recommendation
 score breakdown and evidence by source. In **Tool runs**, use the run number to check
 its status, return code and record counts.
 
+## Compare history
+
+Open the later session and select **Compare**. The newest earlier session
+for that target is selected automatically. Use **Baseline** to change it.
+Filter by change type, search titles and select a row to read the reason
+and recommended action. **Export comparison** saves all rows as a separate
+HTML report. The footer's **Export session** still applies to the loaded
+session only.
+
+Use **Tool runs** to check gaps in coverage. The **Incomplete** filter
+includes skipped, unavailable and timed-out runs. Select a row for an
+explanation of the recorded status. Run numbers stay the same when filtering.
+
 ## Export the entire session
 
 Select a format and choose **Export session**. Filtering, sorting and selecting

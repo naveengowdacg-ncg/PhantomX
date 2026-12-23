@@ -16,6 +16,8 @@ from analysis.normalizer import Normalizer
 from analysis.scoring import RiskEngine
 
 from core.privacy import redact_text
+from reporting.comparison import SessionComparison, previous_sessions
+from reporting.health import session_health
 from reporting.reporter import Reporter
 from reporting.review import FORMATS, SessionReview, export_reports, single_line
 from core.settings import load_settings
@@ -431,6 +433,56 @@ class App:
                 print("    Verification states disagree.")
             print("    " + single_line(entry["finding"].recommendation or "No recommendation recorded."))
 
+    def health(self, args):
+        if not self.last_session:
+            print("Use load to open a session first.")
+            return
+        selection = " ".join(args).strip().casefold() or "all"
+        runs = session_health(self.last_session)
+        matching = [run for run in runs if run.matches(selection) or run.source.casefold() == selection]
+        print(f"Run health   ·   Showing {len(matching)} of {len(runs)} recorded runs")
+        if not runs:
+            print("Coverage is unknown because there are no run records.")
+        for run in matching:
+            print(run.line())
+
+    def compare(self, args):
+        if not self.last_session:
+            print("Use load to open the current session first.")
+            return
+        export = "--html" in args
+        ids = [item for item in args if item != "--html"]
+        if len(ids) > 1:
+            print("Usage: compare [earlier_session_id] [--html]")
+            return
+        try:
+            if ids:
+                earlier_id = ids[0]
+            else:
+                candidates = previous_sessions(self.storage, self.last_session)
+                if not candidates:
+                    print("No earlier session for this target in recent history. You can specify a baseline ID.")
+                    return
+                for index, item in enumerate(candidates, 1):
+                    print(f"{index:>3}  {single_line(item['started_at'])}  "
+                          f"{single_line(item['profile'])}  {single_line(item['session_id'])}")
+                answer = input("Earlier session number (Enter to cancel) > ").strip()
+                if not answer:
+                    return
+                if not answer.isdecimal() or not 1 <= int(answer) <= len(candidates):
+                    print("Choose a number from the list.")
+                    return
+                earlier_id = candidates[int(answer) - 1]["session_id"]
+            comparison = SessionComparison(self.reporter, self.storage.load(earlier_id), self.last_session)
+            for line in comparison.lines():
+                print(line)
+            if export:
+                print(f"Created: {comparison.export_html(self.reporter)}")
+        except (KeyboardInterrupt, EOFError):
+            return
+        except Exception as error:
+            _print_record(f"Could not compare sessions. {error}")
+
     def help(self):
         print("""
 Target / tools
@@ -459,6 +511,8 @@ Reports
   review summary                             Session counts and coverage
   review remediation [severity] [text]       Recommended actions by source
   review evidence [severity|shared|conflicts] [text]  Scoring and per-source evidence
+  health [incomplete|status|source]           Explain outcomes in a saved session
+  compare [earlier_session_id] [--html]       Compare an earlier session with the loaded one
   report                                     Choose an export format
   report html|pdf|markdown|summary|all        Write review reports (summary is counts-only JSON)
   report json                                Write a raw JSON archive including captured output
@@ -796,6 +850,14 @@ Examples
 
         if cmd == "review":
             self.review(parts[1:])
+            return True
+
+        if cmd == "health":
+            self.health(parts[1:])
+            return True
+
+        if cmd == "compare":
+            self.compare(parts[1:])
             return True
 
         if cmd == "results":

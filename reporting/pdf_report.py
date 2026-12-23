@@ -1,5 +1,7 @@
 """Paginated, dependency-free PDF presentation of saved assessment records."""
 
+from reporting.health import run_health
+
 _NAVY = "0.06 0.17 0.25"
 _TEAL = "0.00 0.43 0.39"
 _MUTED = "0.29 0.38 0.46"
@@ -210,10 +212,13 @@ def _layout(reporter, session, entries, summary):
     if not session.results:
         doc.paragraph("No runs recorded.")
     for number, run in enumerate(session.results, 1):
-        elapsed = reporter._numeric(run.duration_seconds)
+        health = run_health(number, run)
         code = run.return_code if run.return_code is not None else "unavailable"
-        doc.paragraph(f"Run {number}  |  {run.tool}  |  {run.status}  |  {elapsed:.2f} s  |  Return code {code}"
+        doc.reserve(42)
+        doc.paragraph(f"Run {number}  |  {health.source}  |  {health.status}  |  {health.duration}  |  Return code {code}"
                       f"  |  Findings {len(run.findings)}")
+        if health.status != "success" or not run.findings:
+            doc.paragraph(health.explanation, 9, _MUTED, indent=12)
     notes = reporter.review_notes(session)
     if notes:
         doc.section("Workflow notes")

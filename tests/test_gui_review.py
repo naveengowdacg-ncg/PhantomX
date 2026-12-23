@@ -144,3 +144,33 @@ def test_gui_export_respects_raw_cancel_and_includes_filtered_results(window, tm
     payload = json.loads(next(tmp_path.glob("summary_*.json")).read_text(encoding="utf-8"))
     assert payload["report_summary"]["distinct_report_entry_count"] == 2
     assert window.match_label["text"] == "1 of 2"
+
+
+def test_comparison_reset_and_filtered_run_numbers(window, tmp_path, monkeypatch):
+    earlier = sample()
+    earlier.started_at = "2025-01-01T00:00:00Z"
+    earlier.results[0].findings.pop()
+    window.backend.storage.save(earlier)
+    current = sample()
+    current.started_at = "2026-01-01T00:00:00Z"
+    current.results.append(ToolResult("review", "policy", current.target, "", "", None,
+                                     status="timeout", stderr="sensitive diagnostic"))
+    window._populate_session(current)
+    window.run_filter.set("Incomplete")
+    assert window.runs_tree.get_children() == ("2",)
+    assert "time limit" in window.run_details["text"]
+    assert "sensitive diagnostic" not in window.run_details["text"]
+    panel = window.comparison
+    window.notebook.select(panel)
+    window.root.update()
+    assert panel.comparison.counts["Uncertain"] == 1
+    panel.kind.set("Uncertain")
+    panel.query.set("access")
+    assert panel.counter["text"] == "1 of 2"
+    assert "Access review" in panel.detail.get("1.0", "end")
+    monkeypatch.setattr("comparison_panel.messagebox.showinfo", lambda *args, **kwargs: None)
+    panel.export.invoke()
+    assert "Retention" in next(tmp_path.glob("comparison_*.html")).read_text(encoding="utf-8")
+    window._populate_session(earlier)
+    assert panel.comparison is None and not panel.tree.get_children()
+    assert panel.export.instate(("disabled",))

@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from hashlib import sha256
+from reporting.health import run_health
 
 
 _CSS = """
@@ -95,6 +96,54 @@ footer { padding: 2rem 0 }
 """
 
 _STYLE_HASH = b64encode(sha256(_CSS.encode()).digest()).decode("ascii")
+_POLICY = (
+    "default-src 'none'; style-src 'sha256-" + _STYLE_HASH + "'; base-uri 'none'; form-action 'none'"
+)
+
+
+def render_comparison(reporter, comparison):
+    """Keep comparison exports separate from the full session archives."""
+    html = reporter._html
+    links, sections = [], []
+    for index, (label, count) in enumerate(comparison.counts.items()):
+        text = f"{html(label)} ({count})"
+        if not count:
+            links.append(f'<span class="muted">{text}</span>')
+            continue
+        links.append(f'<a href="#group-{index}">{text}</a>')
+        cards = []
+        for row in comparison.rows:
+            if row.status != label:
+                continue
+            cards.append(f"""
+<article class="panel">
+  <div class="row"><span class="eyebrow">{html(label)}</span>
+    <span>Baseline &nbsp; {html(row.before)} &nbsp; &rarr; &nbsp; Current &nbsp; <b>{html(row.after)}</b></span></div>
+  <h3>{html(row.title)}</h3>
+  <p class="muted">{html(row.explanation)}</p>
+  <p class="action"><strong>Review action</strong><br>{html(row.action)}</p>
+</article>""")
+        sections.append(f"""
+<section id="group-{index}"><div class="row"><h2>{text}</h2>
+<a href="#overview" class="top">Back to overview</a></div>{''.join(cards)}</section>""")
+    warnings = " ".join(html(message) for message in comparison.warnings)
+    notice = f'<p class="notice">{warnings}</p>' if warnings else ""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{_POLICY}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhantomX · Session comparison</title><style>{_CSS}</style></head>
+<body><header id="overview"><div class="bar">
+<div class="brand">Phantom<span>X</span></div>Confidential &middot; Session comparison
+</div></header><main>
+<div class="intro"><p class="eyebrow">Finding history</p><h1>{html(comparison.target)}</h1>
+<dl class="meta"><div><dt>Baseline</dt><dd>{html(comparison.dates[0])}</dd></div>
+<div><dt>Current</dt><dd>{html(comparison.dates[1])}</dd></div></dl></div>
+<div class="panel"><h2>Distinct findings &nbsp; {comparison.totals[0]} &rarr; {comparison.totals[1]}</h2>
+<p class="muted">Matching uses saved records. A missing finding alone cannot confirm a fix.</p>
+{notice}<section class="meta" aria-label="Changes by category">{''.join(links)}</section></div>
+{''.join(sections) or '<p>Neither session contains recorded findings.</p>'}
+</main><footer>Confidential &middot; Review this comparison before sharing.</footer></body></html>"""
 
 
 def _distribution(counts, first_by_level, total):
@@ -152,16 +201,20 @@ def _coverage(reporter, results):
     if not results:
         return "<p>No runs were recorded.</p>"
     html = reporter._html
-    rows = "".join(
-        f'<tr id="run-{number}"><td><b>{number:02} &middot; {html(run.tool)}</b>'
-        f'<br><span class="muted">{html(run.target)}</span></td>'
-        f'<td>{html(run.status)}</td><td>{len(run.findings)}</td></tr>'
-        for number, run in enumerate(results, 1)
-    )
+    rows = []
+    for number, run in enumerate(results, 1):
+        health = run_health(number, run)
+        rows.append(
+            f'<tr id="run-{number}"><td><b>{number:02} &middot; {html(health.source)}</b>'
+            f'<br><span class="muted">{html(run.target)}</span>'
+            f'<br>{html(health.explanation)}</td>'
+            f'<td>{html(health.status)}<br><span class="muted">{html(health.duration)}</span></td>'
+            f'<td>{health.findings}</td></tr>'
+        )
     return (
         '<table aria-label="Run coverage"><thead><tr><th scope="col">Source and target</th>'
         '<th scope="col">Status</th><th scope="col">Findings</th></tr></thead>'
-        f"<tbody>{rows}</tbody></table>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
     )
 
 
@@ -206,7 +259,7 @@ def render_html(reporter, session, entries, summary):
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-{_STYLE_HASH}'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="{_POLICY}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PhantomX · Security assessment</title>
 <style>{_CSS}</style>

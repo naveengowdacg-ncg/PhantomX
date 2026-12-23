@@ -10,6 +10,7 @@ from pathlib import Path
 from html import escape
 
 from core.privacy import redact_text, safe_endpoint
+from reporting.health import run_health, status_name
 from reporting.html_report import render_html
 from reporting.pdf_report import pdf_report_lines, render_pdf
 from analysis.correlation import CorrelationEngine
@@ -20,10 +21,6 @@ class Reporter:
     _redact_urls = staticmethod(redact_text)
     _safe_endpoint = staticmethod(safe_endpoint)
     SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
-    RUN_STATUSES = frozenset({
-        "success", "failed", "skipped", "unavailable", "misconfigured", "scope_denied",
-        "timeout", "cancelled", "output_limited", "parse_error", "scoring_error", "error",
-    })
     _MAX_FILENAME_ID = 160
     VERIFICATION_FIELDS = {
         "verification_status": "Verification status",
@@ -65,12 +62,7 @@ class Reporter:
         levels = dict.fromkeys(cls.SEVERITIES, 0)
         for entry in entries:
             levels[cls.severity_name(entry["finding"].severity)] += 1
-        statuses = Counter()
-        for run in session.results:
-            name = str(run.status).strip().lower()
-            if name == "missing":
-                name = "unavailable"
-            statuses[name if name in cls.RUN_STATUSES else "unknown"] += 1
+        statuses = Counter(status_name(run.status) for run in session.results)
         raw = sum(len(run.findings) for run in session.results)
         return {
             "raw_finding_count": raw,
@@ -414,6 +406,9 @@ class Reporter:
         data["report_summary"] = {
             "attack_surface": asset_graph["summary"],
             **self.summary(session, entries),
+            "run_health": [
+                vars(run_health(i, run)) for i, run in enumerate(session.results, 1)
+            ],
             "correlation_groups": [
                 {
                     "representative_finding_id": entry["finding"].finding_id,
@@ -563,9 +558,10 @@ class Reporter:
 
         lines += ["", "## Tool Execution", ""]
         for index, result in enumerate(session.results, 1):
+            health = run_health(index, result)
             lines.append(
-                f"- Run {index} · **{self._markdown(result.tool)}** — {self._markdown(result.status)}, "
-                f"{self._numeric(result.duration_seconds):.2f}s, findings: {len(result.findings)}"
+                f"- Run {index} · **{self._markdown(health.source)}** — {self._code(health.status)}, "
+                f"{health.duration}, findings: {health.findings}. {health.explanation}"
             )
         if not session.results:
             lines.append("No runs recorded.")

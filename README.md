@@ -240,6 +240,31 @@ The run numbers correspond to **Tool runs** in the GUI. In HTML, expand a
 finding and follow a run link to check its outcome. Source agreement alone
 does not confirm a finding. These review profiles only read the current session.
 
+### Check coverage and compare saved sessions
+
+Load the later session first. These commands use only recorded results.
+
+| Command | What it shows |
+| --- | --- |
+| `health` | Every saved run, its duration, outcome and interpretation |
+| `health incomplete` | Runs without a successful result, including skips and timeouts |
+| `health timeout` or `health <source>` | One status or source, with original run numbers |
+| `compare` | A numbered choice of earlier sessions for the same target |
+| `compare <earlier_session_id> --html` | A comparison in the terminal and a standalone HTML file |
+
+The picker searches the 500 most recent sessions. A baseline ID can also
+select an older record. Both sessions need timestamps with time zones.
+Comparisons leave the loaded session, active target and scope unchanged.
+
+The comparison matches records by title, category, target and available
+identifiers and endpoint details. **Repeated** means the reviewed fields
+match. **Changed** identifies differences in ratings, sources, evidence,
+recommendations, verification or run status. **New** and **Not observed**
+refer only to this pair of sessions. A missing finding does not establish
+that an issue was fixed. Ambiguous matches and one-sided observations with
+different or incomplete coverage are marked **Uncertain**. The comparison
+may still contain sensitive titles and recommendations.
+
 ### Export options
 
 Enter `report` to choose a format (default HTML), or use a command below.
